@@ -115,9 +115,9 @@ static size_t sWorkingMemorySize = 256*1024;
 
 #ifdef HXCPP_GC_MOVING
 // Just not sure what this shold be
-static size_t sgMaximumFreeSpace = 512*1024*1024;
+static size_t sgMaximumFreeSpace = 1024*1024*1024;
 #else
-static size_t sgMaximumFreeSpace = 512*1024*1024;
+static size_t sgMaximumFreeSpace = 1024 * 1024 * 1024;
 #endif
 
 
@@ -471,6 +471,9 @@ extern void scriptMarkStack(hx::MarkContext *);
 #ifdef HXCPP_GC_BIG_BLOCKS
    #define IMMIX_BLOCK_BITS      16
    typedef unsigned int BlockIdType;
+#elif defined(HXCPP_GC_BLOCK_16K)
+   #define IMMIX_BLOCK_BITS      14
+   typedef unsigned int BlockIdType;
 #else
    #define IMMIX_BLOCK_BITS      15
    typedef unsigned short BlockIdType;
@@ -483,7 +486,11 @@ extern void scriptMarkStack(hx::MarkContext *);
 #define IMMIX_LINES             (1<<IMMIX_LINE_COUNT_BITS)
 
 
-#define IMMIX_HEADER_LINES      (IMMIX_LINES>>IMMIX_LINE_BITS)
+#if defined(HXCPP_GC_BLOCK_16K)
+   #define IMMIX_HEADER_LINES    4
+#else
+   #define IMMIX_HEADER_LINES    (IMMIX_LINES>>IMMIX_LINE_BITS)
+#endif
 #define IMMIX_USEFUL_LINES      (IMMIX_LINES - IMMIX_HEADER_LINES)
 
 #define IMMIX_MAX_ALLOC_GROUPS_SIZE  (1<<IMMIX_BLOCK_GROUP_BITS)
@@ -708,7 +715,7 @@ struct HoleRange
 hx::QuickVec<struct BlockDataInfo *> *gBlockInfo = 0;
 static int gBlockInfoEmptySlots = 0;
 
-#define FRAG_THRESH 20
+#define FRAG_THRESH 14
 
 #define ZEROED_NOT    0
 #define ZEROED_THREAD 1
@@ -2532,7 +2539,7 @@ void FindZombies(MarkContext &inContext)
 
 bool IsWeakRefValid(const HX_CHAR *inPtr)
 {
-   unsigned char mark = ((unsigned char *)inPtr)[HX_ENDIAN_MARK_ID_BYTE] & ~HX_GC_REMEMBERED;
+   unsigned char mark = ((unsigned char *)inPtr)[HX_ENDIAN_MARK_ID_BYTE];
 
     // Special case of member closure - check if the 'this' pointer is still alive
    return  mark==gByteMarkID;
@@ -2540,7 +2547,7 @@ bool IsWeakRefValid(const HX_CHAR *inPtr)
 
 bool IsWeakRefValid(hx::Object *inPtr)
 {
-   unsigned char mark = ((unsigned char *)inPtr)[HX_ENDIAN_MARK_ID_BYTE] & ~HX_GC_REMEMBERED;
+   unsigned char mark = ((unsigned char *)inPtr)[HX_ENDIAN_MARK_ID_BYTE];
 
     // Special case of member closure - check if the 'this' pointer is still alive
     bool isCurrent = mark==gByteMarkID;
@@ -2549,7 +2556,7 @@ bool IsWeakRefValid(hx::Object *inPtr)
         hx::Object *thiz = (hx::Object *)inPtr->__GetHandle();
         if (thiz)
         {
-            mark = ((unsigned char *)thiz)[HX_ENDIAN_MARK_ID_BYTE] & ~HX_GC_REMEMBERED;
+            mark = ((unsigned char *)thiz)[HX_ENDIAN_MARK_ID_BYTE];
             if (mark==gByteMarkID)
             {
                // The object is still alive, so mark the closure and continue
@@ -3476,7 +3483,7 @@ public:
       }
       #endif
 
-      #ifndef HXCPP_GC_BIG_BLOCKS
+      #if !defined(HXCPP_GC_BIG_BLOCKS) && !defined(HXCPP_GC_BLOCK_16K)
       // Currently, we only have 2 bytes for a block header
       if (mAllBlocks.size()+newBlockCount >= 0xfffe )
       {
@@ -5171,7 +5178,7 @@ public:
          }
 
 
-         bool isFragged = stats.fragScore > mAllBlocks.size()*FRAG_THRESH*1.5;
+         bool isFragged = stats.fragScore > mAllBlocks.size()*FRAG_THRESH;
          if (doRelease || isFragged || hx::gAlwaysMove)
          {
             if (isFragged && sgTimeToNextTableUpdate>1)
@@ -5293,7 +5300,7 @@ public:
 
       if (after_gen<0.85)
       {
-         sGcMode = gcmFull;
+         sGcMode = gcmGenerational;
       }
       else
       {
