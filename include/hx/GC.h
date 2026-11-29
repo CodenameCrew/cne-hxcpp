@@ -178,6 +178,11 @@ extern int sgTargetFreeSpacePercentage;
 
 extern HXCPP_EXTERN_CLASS_ATTRIBUTES int gByteMarkID;
 
+// [GC-STEP] Non-zero while a mark cycle is suspended mid-drain (mutator runs
+// against a partial mark).  The write barrier relaxes its target check while
+// this is set - see HX_OBJ_WB_CTX below.
+extern HXCPP_EXTERN_CLASS_ATTRIBUTES volatile int gGcCycleActive;
+
 // Call in response to a gPauseForCollect. Normally, this is done for you in "new"
 void PauseForCollect();
 
@@ -464,9 +469,18 @@ typedef ImmixAllocator Ctx;
 
 
 #ifdef HXCPP_GC_GENERATIONAL
+  // [GC-STEP] With a suspended mark (gGcCycleActive), the completing attempt
+  // CONTINUES the partial mark instead of re-tracing from roots, so an edge
+  // written into an already-scanned container must fire the barrier no matter
+  // the target's colour: the stock white-only check would miss old->old
+  // writes (target carries a previous cycle id) and the object would be
+  // reclaimed while reachable.  Same relaxation as the gcgc branch's
+  // HXCPP_GC_INCREMENTAL barrier (value[byte] != gByteMarkID); outside
+  // suspension windows the atomic-collect white-only check is restored, so
+  // the whole-collect cost is unchanged.
   #define HX_OBJ_WB_CTX(obj,value,ctx) { \
         unsigned char &mark =  ((unsigned char *)(obj))[ HX_ENDIAN_MARK_ID_BYTE]; \
-        if (mark == ::hx::gByteMarkID && value && !((unsigned char *)(value))[ HX_ENDIAN_MARK_ID_BYTE  ] ) { \
+        if (mark == ::hx::gByteMarkID && value && (!((unsigned char *)(value))[ HX_ENDIAN_MARK_ID_BYTE  ] || ::hx::gGcCycleActive) ) { \
             mark|=HX_GC_REMEMBERED; \
             ctx->pushReferrer(obj); \
      } }
