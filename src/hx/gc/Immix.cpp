@@ -333,6 +333,11 @@ static size_t sWorkingMemorySize = 256*1024;
 static volatile int sGcSoftPending = 0;
 static size_t sSoftTriggerRows = 0;
 
+static inline void UpdateSoftTriggerRows()
+{
+   sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*3/5;
+}
+
 // Time floor; 0 disables, HXCPP_GC_MINOR_INTERVAL_MS overrides.
 #ifdef HXCPP_GC_MINOR_INTERVAL_MS
 static double sMinorIntervalSeconds = (double)(HXCPP_GC_MINOR_INTERVAL_MS)/1000.0;
@@ -459,8 +464,10 @@ static int gcThreadCount()
    return cached;
 }
 
+#if GC_LOG_ON
 static volatile int sgArrayMarkCount = 0;
 static volatile int sgMarkCalls = 0;
+#endif
 
 #ifdef PROFILE_THREAD_USAGE
 static int sThreadMarkCountData[MAX_GC_THREADS+1];
@@ -4451,6 +4458,9 @@ public:
          }
       }
 
+      if (!groups)
+         return 0;
+
       // Filter mFreeBlocks before the compaction frees the BlockDataInfo, or
       // GetNextFree dereferences freed metadata.
       int fWrite = 0;
@@ -4463,16 +4473,6 @@ public:
       mFreeBlocks.setSize(fWrite);
       for(int i=0;i<BLOCK_OFSIZE_COUNT;i++)
          mNextFreeBlockOfSize[i] = fWrite;
-      for(int i=fWrite-1;i>=0;i--)
-      {
-         int slot = mFreeBlocks[i]->mMaxHoleSize >> IMMIX_LINE_BITS;
-         if (slot>=BLOCK_OFSIZE_COUNT)
-            slot = BLOCK_OFSIZE_COUNT-1;
-         mNextFreeBlockOfSize[slot] = i;
-      }
-      for(int i=BLOCK_OFSIZE_COUNT-2;i>=0;i--)
-         if (mNextFreeBlockOfSize[i]>mNextFreeBlockOfSize[i+1])
-            mNextFreeBlockOfSize[i] = mNextFreeBlockOfSize[i+1];
 
       // erase() per removal made big releases O(n^2).
       int write = 0;
@@ -5204,10 +5204,8 @@ public:
          int rootsN = (int)hx::sgRootSet.size() + (hx::sgOffsetRootSet ? (int)hx::sgOffsetRootSet->size() : 0);
          int arrayN = (int)sgArrayMarkCount;
          int markCalls = (int)sgMarkCalls;
-         #endif
          sgArrayMarkCount = 0;
          sgMarkCalls = 0;
-         #if GC_LOG_ON
          GCPerfLog("t=%.2f marksplit init=%.3f statics=%.3f roots=%.3f zombies=%.3f locals=%.3f drain=%.3f weakfin=%.3f total=%.3f rootsN=%d stacks=%d arrayN=%d markCalls=%d",
             mT0,
             (mT1-mT0)*1000, (mT2-mT1)*1000, (mT3-mT2)*1000, (mT4-mT3)*1000,
@@ -5581,7 +5579,7 @@ public:
             size_t targetFree = std::max((size_t)hx::sgMinimumFreeSpace, mem/100 * (size_t)hx::sgTargetFreeSpacePercentage );
             targetFree = std::min(targetFree, (size_t)sgMaximumFreeSpace );
             sWorkingMemorySize = std::max( mem + targetFree, (size_t)hx::sgMinimumWorkingMemory);
-            sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*3/5;
+            UpdateSoftTriggerRows();
 
             size_t allMem = GetWorkingMemory();
             // 8 Meg too much?
@@ -5698,7 +5696,7 @@ public:
       if (!generational)
       {
          sWorkingMemorySize = std::max( mem + targetFree, (size_t)hx::sgMinimumWorkingMemory);
-         sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*3/5;
+         UpdateSoftTriggerRows();
       }
       else
       {
@@ -5707,7 +5705,7 @@ public:
          if (mRowsInUse + sSoftTriggerRows/8 >= sSoftTriggerRows)
          {
             sWorkingMemorySize = sWorkingMemorySize * 5 / 4;
-            sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*3/5;
+            UpdateSoftTriggerRows();
          }
       }
 
@@ -7778,10 +7776,6 @@ void __hxcpp_gc_yieldpoint()
 
    CollectFromThisThread(false,false);
 }
-
-#ifdef _MSC_VER
-#pragma comment(linker, "/export:__hxcpp_gc_yieldpoint")
-#endif
 
 //#define HXCPP_FORCE_OBJ_MAP
 
