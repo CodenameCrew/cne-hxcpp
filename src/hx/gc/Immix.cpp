@@ -1,4 +1,4 @@
-﻿#include <hxcpp.h>
+#include <hxcpp.h>
 
 #include <hx/GC.h>
 #include <hx/Memory.h>
@@ -5359,9 +5359,13 @@ public:
 
       mT7 = GC_TIMESTAMP(); // FindZombies + weak hashes + finalizers
       {
+         // The counters are read by the log line only; the reset must happen
+         // in every build so the atomics cannot wrap.
+         #if GC_LOG_ON
          int rootsN = (int)hx::sgRootSet.size() + (hx::sgOffsetRootSet ? (int)hx::sgOffsetRootSet->size() : 0);
          int arrayN = (int)sgArrayMarkCount;
          int markCalls = (int)sgMarkCalls;
+         #endif
          sgArrayMarkCount = 0;
          sgMarkCalls = 0;
          #if GC_LOG_ON
@@ -5440,7 +5444,9 @@ public:
       #endif
 
       STAMP(t0)
+      #if GC_LOG_ON
       double tPerf0 = GC_TIMESTAMP();
+      #endif
 
       // We are the collector - all must wait for us
       LocalAllocator *this_local = 0;
@@ -5551,7 +5557,9 @@ public:
 
 
       STAMP(t2)
+      #if GC_LOG_ON
       double tPerfMark = GC_TIMESTAMP();
+      #endif
 
 
       // Sweep blocks
@@ -5668,7 +5676,9 @@ public:
       size_t bytesInUse = mRowsInUse<<IMMIX_LINE_BITS;
 
       STAMP(t3)
+      #if GC_LOG_ON
       double tPerfReclaim = GC_TIMESTAMP();
+      #endif
 
 
       #ifdef HXCPP_TELEMETRY
@@ -5722,7 +5732,9 @@ public:
 
 
       STAMP(t4)
+      #if GC_LOG_ON
       double tPerfLarge = GC_TIMESTAMP();
+      #endif
 
       bool defragged = false;
 
@@ -5841,7 +5853,9 @@ public:
 
 
       STAMP(t5)
+      #if GC_LOG_ON
       double tPerfStats = GC_TIMESTAMP();
+      #endif
 
       size_t mem = mRowsInUse<<IMMIX_LINE_BITS;
       size_t baseMem = full ? bytesInUse : mem;
