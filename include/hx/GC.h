@@ -36,18 +36,10 @@ HXCPP_EXTERN_CLASS_ATTRIBUTES void   __hxcpp_gc_compact();
 HXCPP_EXTERN_CLASS_ATTRIBUTES int   __hxcpp_gc_trace(hx::Class inClass, bool inPrint);
 HXCPP_EXTERN_CLASS_ATTRIBUTES int   __hxcpp_gc_used_bytes();
 HXCPP_EXTERN_CLASS_ATTRIBUTES double __hxcpp_gc_mem_info(int inWhat);
-// Diagnostic live-object census: one full collect, per-class table appended
-// to gc_census.log.  Only compiled with -DHXCPP_GC_CENSUS; otherwise this is
-// a no-op stub.
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_census_dump();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_enter_gc_free_zone();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_exit_gc_free_zone();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_safe_point();
-// GC safepoint for the frame loop: runs a pending proactive collection at a
-// frame boundary (in the frame-pacer dead time) instead of stalling an
-// allocation mid-frame.  Cheap no-op when nothing is pending.  extern "C" so
-// the frame loop (lime's ndll) can GetProcAddress it from the exe by the
-// plain name.
 extern "C" HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_yieldpoint();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_spam_collects(int inEveryNCalls);
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_set_minimum_working_memory(int inBytes);
@@ -465,12 +457,8 @@ typedef ImmixAllocator Ctx;
 
 
 #ifdef HXCPP_GC_GENERATIONAL
-  // The REMEMBERED stamp would otherwise permanently disarm the barrier for
-  // that container (mark becomes id|0x40, which fails the "mark ==
-  // gByteMarkID" test), so every store after the first one silently lost its
-  // edge until the next collect's remembered-set patch cleared the bit.  Keep
-  // firing for already-remembered containers; pushReferrer is idempotent (the
-  // container is simply re-walked).
+  // Without the second test, a REMEMBERED container silently drops every
+  // later store in the same cycle.
   #define HX_OBJ_WB_CTX(obj,value,ctx) { \
         unsigned char &mark =  ((unsigned char *)(obj))[ HX_ENDIAN_MARK_ID_BYTE]; \
         if ( (mark == ::hx::gByteMarkID || (mark & HX_GC_REMEMBERED)) && value && !((unsigned char *)(value))[ HX_ENDIAN_MARK_ID_BYTE  ] ) { \

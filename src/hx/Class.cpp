@@ -12,8 +12,6 @@ namespace hx
 typedef std::map<String,Class> ClassMap;
 static ClassMap *sClassMap = 0;
 
-// Snapshot of markable classes: avoids walking the sClassMap red-black tree
-// on every collect.  Rebuilt lazily whenever a class is (re)registered.
 static hx::QuickVec<Class> sMarkableClasses;
 static bool sMarkableClassesDirty = true;
 
@@ -327,9 +325,7 @@ void MarkClassStatics(hx::MarkContext *__inCtx)
    MarkPushClass("MarkClassStatics",__inCtx);
    #endif
    #ifndef HXCPP_DEBUG
-   // Release: linear walk of a lazily-rebuilt snapshot (class registration is
-   // rare, so the snapshot is stable across collects).  Only runs on the
-   // collector thread (STW), so no locking is needed against registration.
+   // Rebuild runs on the collecting thread only; no lock needed.
    if (sMarkableClassesDirty)
    {
       sMarkableClasses.clear();

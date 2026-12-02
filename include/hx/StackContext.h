@@ -362,8 +362,7 @@ enum
 
 struct MarkChunk
 {
-   // 248: 4x the original 62 - fewer global-queue handoffs during parallel
-   // marking (each handoff is a CAS pop + possible wake check).
+   // 4x the original 62: fewer global-queue handoffs.
    enum { SIZE = 248 };
    enum { OBJ_ARRAY_JOB = -1 };
 

@@ -306,18 +306,6 @@ public:
 
 typedef ::cpp::Variant Val;
 
-// Generational GC switch.  The single control is the project.xml haxedef
-// `<haxedef name="HXCPP_GC_GENERATIONAL"/>`:
-//   - the haxe compiler (gencpp is_gc_element) then emits barrier'd field
-//     setters + barrier'd assignments for every class,
-//   - the tag="haxe" plumbing in toolchain/common-defines.xml forwards -D to
-//     ALL hxcpp lib compile lines too, so Immix.cpp sees the same define.
-// Comment the haxedef out to return to the stock full-mark GC; do NOT mix
-// states (headers and every TU must agree, StackContext layout included).
-//
-// The nursery coupling below is OFFICIAL upstream hxcpp - generational mode
-// requires it (removing it breaks generational at startup).
-
 #ifdef HXCPP_GC_GENERATIONAL
   #define HXCPP_GC_NURSERY
 #endif
