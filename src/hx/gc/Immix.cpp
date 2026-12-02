@@ -329,13 +329,13 @@ int gInAlloc = false;
 // This is recalculated from the other parameters
 static size_t sWorkingMemorySize = 256*1024;
 
-// Past 60% of the target, lime's frame loop collects instead of an allocation.
+// Past 80% of the target, lime's frame loop collects instead of an allocation.
 static volatile int sGcSoftPending = 0;
 static size_t sSoftTriggerRows = 0;
 
 static inline void UpdateSoftTriggerRows()
 {
-   sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*3/5;
+   sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*4/5;
 }
 
 // Time floor; 0 disables, HXCPP_GC_MINOR_INTERVAL_MS overrides.
@@ -3892,9 +3892,11 @@ public:
 
    bool allowMoreBlocks()
    {
-      // Measured: refusing growth turned every allocation frame into a minor
-      // collect.
+      #ifdef HXCPP_GC_GENERATIONAL
+      return sGcMode==gcmFull;
+      #else
       return true;
+      #endif
    }
 
    void repoolReclaimedBlock(BlockDataInfo *block)
