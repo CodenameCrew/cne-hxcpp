@@ -37,15 +37,16 @@ HXCPP_EXTERN_CLASS_ATTRIBUTES int   __hxcpp_gc_trace(hx::Class inClass, bool inP
 HXCPP_EXTERN_CLASS_ATTRIBUTES int   __hxcpp_gc_used_bytes();
 HXCPP_EXTERN_CLASS_ATTRIBUTES double __hxcpp_gc_mem_info(int inWhat);
 // Diagnostic live-object census: one full collect, per-class table appended
-// to gc_census.log (see Immix.cpp census section).
+// to gc_census.log.  Only compiled with -DHXCPP_GC_CENSUS; otherwise this is
+// a no-op stub.
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_census_dump();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_enter_gc_free_zone();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_exit_gc_free_zone();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_safe_point();
 // GC safepoint for the frame loop: runs a pending proactive collection at a
 // frame boundary (in the frame-pacer dead time) instead of stalling an
-// allocation mid-frame.  Cheap no-op when nothing is pending.  extern "C"
-// so the frame loop (lime's ndll) can GetProcAddress it from the exe by the
+// allocation mid-frame.  Cheap no-op when nothing is pending.  extern "C" so
+// the frame loop (lime's ndll) can GetProcAddress it from the exe by the
 // plain name.
 extern "C" HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_yieldpoint();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_spam_collects(int inEveryNCalls);
@@ -177,11 +178,6 @@ extern int sgTargetFreeSpacePercentage;
 
 
 extern HXCPP_EXTERN_CLASS_ATTRIBUTES int gByteMarkID;
-
-// [GC-STEP] Non-zero while a mark cycle is suspended mid-drain (mutator runs
-// against a partial mark).  The write barrier relaxes its target check while
-// this is set - see HX_OBJ_WB_CTX below.
-extern HXCPP_EXTERN_CLASS_ATTRIBUTES volatile int gGcCycleActive;
 
 // Call in response to a gPauseForCollect. Normally, this is done for you in "new"
 void PauseForCollect();
@@ -469,30 +465,18 @@ typedef ImmixAllocator Ctx;
 
 
 #ifdef HXCPP_GC_GENERATIONAL
-  // [GC-STEP] With a suspended mark (gGcCycleActive), the completing attempt
-  // CONTINUES the partial mark instead of re-tracing from roots, so an edge
-  // written into an already-scanned container must fire the barrier no matter
-  // the target's colour: the stock white-only check would miss old->old
-  // writes (target carries a previous cycle id) and the object would be
-  // reclaimed while reachable.  Same relaxation as the gcgc branch's
-  // HXCPP_GC_INCREMENTAL barrier (value[byte] != gByteMarkID); outside
-  // suspension windows the atomic-collect white-only check is restored, so
-  // the whole-collect cost is unchanged.
+  // The REMEMBERED stamp would otherwise permanently disarm the barrier for
+  // that container (mark becomes id|0x40, which fails the "mark ==
+  // gByteMarkID" test), so every store after the first one silently lost its
+  // edge until the next collect's remembered-set patch cleared the bit.  Keep
+  // firing for already-remembered containers; pushReferrer is idempotent (the
+  // container is simply re-walked).
   #define HX_OBJ_WB_CTX(obj,value,ctx) { \
         unsigned char &mark =  ((unsigned char *)(obj))[ HX_ENDIAN_MARK_ID_BYTE]; \
-        if ( (mark == ::hx::gByteMarkID || (mark & HX_GC_REMEMBERED)) && value && (!((unsigned char *)(value))[ HX_ENDIAN_MARK_ID_BYTE  ] || ::hx::gGcCycleActive) ) { \
+        if ( (mark == ::hx::gByteMarkID || (mark & HX_GC_REMEMBERED)) && value && !((unsigned char *)(value))[ HX_ENDIAN_MARK_ID_BYTE  ] ) { \
             if (!(mark & HX_GC_REMEMBERED)) mark|=HX_GC_REMEMBERED; \
             ctx->pushReferrer(obj); \
      } }
-  // [CRASH-22636/23072/10676] The REMEMBERED stamp used to permanently disarm
-  // the barrier for that container (mark becomes id|0x40, which fails the
-  // "mark == gByteMarkID" test), so every store after the first one in a
-  // suspension window silently lost its edge until the next collect's
-  // remembered-set patch (Immix.cpp init) cleared the bit.  The longer the
-  // suspended window (more step slices), the more edges were lost - which is
-  // exactly why cadence-only never crashes but stepping crashes with a
-  // drifting crash point.  Keep firing for already-remembered containers;
-  // pushReferrer is idempotent (the container is simply re-walked).
   #define HX_OBJ_WB_PESSIMISTIC_CTX(obj,ctx) { \
      unsigned char &mark =  ((unsigned char *)(obj))[ HX_ENDIAN_MARK_ID_BYTE]; \
      if ( (mark == ::hx::gByteMarkID || (mark & HX_GC_REMEMBERED)) )  { \

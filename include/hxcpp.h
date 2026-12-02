@@ -306,28 +306,17 @@ public:
 
 typedef ::cpp::Variant Val;
 
-// [GEN-TEST] Generational GC switch.  The single control is the project.xml
-// haxedef `<haxedef name="HXCPP_GC_GENERATIONAL"/>`:
+// Generational GC switch.  The single control is the project.xml haxedef
+// `<haxedef name="HXCPP_GC_GENERATIONAL"/>`:
 //   - the haxe compiler (gencpp is_gc_element) then emits barrier'd field
 //     setters + barrier'd assignments for every class,
 //   - the tag="haxe" plumbing in toolchain/common-defines.xml forwards -D to
-//     ALL hxcpp lib compile lines too - verified: Immix.cpp carries tags
-//     [haxe,gc] and received -DHXCPP_GC_GENERATIONAL(haxe) without any
-//     hardcode (an earlier hardcode here is no longer needed).
+//     ALL hxcpp lib compile lines too, so Immix.cpp sees the same define.
 // Comment the haxedef out to return to the stock full-mark GC; do NOT mix
 // states (headers and every TU must agree, StackContext layout included).
-// >>> The HXCPP_GC_GENERATIONAL haxedef was required for the 2026-11-27 crash
-// fix: without it the codegen emits raw field stores and the generational
-// minor misses them (~1900 escapes / 34 minors, crash in ~4 min). <<<
 //
-// [GC-STEP] NOTE: the nursery coupling below is OFFICIAL upstream hxcpp -
-// generational mode requires it (removing it breaks generational at startup,
-// confirmed 2026-11-29), so mark suspension (the stepper) runs WITH the
-// nursery.  The v1/v2 suspension crashes were the write barrier's white-only
-// target check missing old->old edges written into already-scanned containers
-// during suspension windows - fixed by the gGcCycleActive relaxation in
-// hx/GC.h (same shape as this fork's gcgc branch HXCPP_GC_INCREMENTAL
-// barrier).  Stepping is on by default (HXCPP_GC_STEP_BUDGET_MS=0 disables).
+// The nursery coupling below is OFFICIAL upstream hxcpp - generational mode
+// requires it (removing it breaks generational at startup).
 
 #ifdef HXCPP_GC_GENERATIONAL
   #define HXCPP_GC_NURSERY

@@ -71,22 +71,14 @@ static void GcRegisterCrashDumpFilter()
 static bool sGcCrashDumpRegistered = (GcRegisterCrashDumpFilter(), true);
 #endif
 
-// [GEN-TEST] Single instrumentation switch for ALL GC logging + timestamps:
-// build with -DHXCPP_GC_PERF to get gc_perf.log (collect / marksplit /
-// genverify lines) and the fine-grained stage stamps.  Without the define
-// everything below compiles to ZERO runtime cost: no file I/O, no clock
-// reads, no formatting.  (The markCalls/arrayN hot-path atomics were already
-// gated by this same define.)
+// GC performance logging: build with -DHXCPP_GC_PERF to get gc_perf.log
+// (collect / marksplit lines) and the fine-grained stage stamps.  Without the
+// define everything below compiles to ZERO runtime cost: no file I/O, no
+// clock reads, no formatting.
 #ifdef HXCPP_GC_PERF
   #define GC_LOG_ON 1
 #else
-  // Shipping/play default: no per-collect logging (gc_perf.log would grow
-  // ~370MB/day of gameplay).  Set to 1 (or build with -DHXCPP_GC_PERF) when
-  // diagnosing; the census path (gc_census.log) is independent of this.
-  // [GC-STEP R0] ON for the incremental-fix validation round (1.5 baselines +
-  // R1/R2 verification all need collect/marksplit/genverify lines).  Turn back
-  // to 0 when the first round closes.  Same exe for step-on/step-off states.
-  #define GC_LOG_ON 1
+  #define GC_LOG_ON 0
 #endif
 #if GC_LOG_ON
   #define GC_TIMESTAMP() __hxcpp_time_stamp()
@@ -114,12 +106,15 @@ static inline void GCPerfLog(const char *, ...) { }
 #endif
 
 // --- Live-object census (diagnostic) ----------------------------------------
+// Build with -DHXCPP_GC_CENSUS to compile it in; otherwise the mark path
+// carries no census code at all and __hxcpp_gc_census_dump is a no-op.
+//
 // Between census-begin (flag set) and census-end the mark path records every
 // first-visit container object (hx::Object) keyed by class: instance count +
 // approximate bytes (rows * line length, so header/padding slack included).
-// Outside census runs the only cost is one predictable never-taken branch in
-// the mark path.  __hxcpp_gc_census_dump (Haxe: GcCensus.dump) runs one full
-// collect with the flag on and writes the top classes to gc_census.log.
+// __hxcpp_gc_census_dump (Haxe: GcCensus.dump) runs one full collect with the
+// flag on and writes the top classes to gc_census.log.
+#ifdef HXCPP_GC_CENSUS
 struct GcCensusSlot
 {
    void *cls;
@@ -231,14 +226,7 @@ static void gcCensusRecord(void *cls, int approxBytes, void *ownerCls, void *cha
    }
    _hx_atomic_add(&sCensusOverflow, 1);
 }
-
-// Bisection switches: setting the env var to 1 disables one subsystem at a
-// time so a crashing run can be narrowed down.
-static bool gcBisectFlag(const char *inName)
-{
-   const char *v = getenv(inName);
-   return v && v[0]=='1';
-}
+#endif // HXCPP_GC_CENSUS
 
 // A single collection can drop thousands of large objects, and free() of the
 // big blocks alone costs milliseconds inside the pause.  Empty block groups
@@ -309,15 +297,6 @@ namespace hx
    int gByteMarkID = 0x10;
    int gRememberedByteMarkID = 0x10 | HX_GC_REMEMBERED;
 
-   // [GC-STEP] Non-zero while a mark cycle is suspended mid-drain (the
-   // mutator runs against a partial mark).  The write barrier in GC.h reads
-   // this: with a partial mark in flight, a container already scanned this
-   // cycle can gain an edge to an OLD (not-yet-reached) object - the stock
-   // barrier's white-target check would not fire and the completing attempt
-   // (which continues the partial mark instead of re-tracing from roots)
-   // would never find the edge (the 2026-11-29 stepper crash).
-   volatile int gGcCycleActive = 0;
-
 
 int gFastPath = 0;
 int gSlowPath = 0;
@@ -327,7 +306,6 @@ int gSlowPath = 0;
 
 using hx::gByteMarkID;
 using hx::gRememberedByteMarkID;
-using hx::gGcCycleActive;
 
 
 namespace hx
@@ -401,24 +379,20 @@ int gInAlloc = false;
 // This is recalculated from the other parameters
 static size_t sWorkingMemorySize = 256*1024;
 
-// Proactive GC safepoint: when the heap crosses 60% of its target, the frame
+// Frame-boundary collection: when the heap crosses 60% of its target the frame
 // loop's __hxcpp_gc_yieldpoint (see lime's SDLApplication::Update) runs the
 // next collection at a frame boundary - in the pacer's dead time - instead of
-// stalling an allocation mid-frame.  The hard in-allocation collect remains
-// as the fallback for bursts that outrun the frame boundaries.
+// stalling an allocation mid-frame.  The hard in-allocation collect remains as
+// the fallback for bursts that outrun the frame boundaries.
 static volatile int sGcSoftPending = 0;
 static size_t sSoftTriggerRows = 0;
 
-// [GEN-CADENCE] Time-based short-collection cadence.  The pressure trigger
-// above only fires once the heap crosses 60% of the working-memory target,
-// and the generational thrash guard grows that target 25% per collect, so
-// the heap drifts higher and higher before anything is cleaned - observed as
-// ~20s between collects with ~10ms pauses.  The time floor keeps the short
-// (generational) cleanup regular: the frame loop's yieldpoint collects
-// whenever the heap has gone this long without one, even while the pressure
-// trigger is still far away.  0 disables the cadence.  Override with the
-// HXCPP_GC_MINOR_INTERVAL_MS env var (parsed lazily on the first yieldpoint
-// call) or the same-named compile-time define (milliseconds).
+// Time floor: the pressure trigger only fires once the heap crosses 60% of the
+// working-memory target, and the generational thrash guard grows that target
+// 25% per collect, so the heap can drift high before anything is cleaned.
+// Collect whenever the heap has gone this long without one.  0 disables it.
+// Override with the HXCPP_GC_MINOR_INTERVAL_MS env var (parsed lazily on the
+// first yieldpoint call) or the same-named compile-time define (milliseconds).
 #ifdef HXCPP_GC_MINOR_INTERVAL_MS
 static double sMinorIntervalSeconds = (double)(HXCPP_GC_MINOR_INTERVAL_MS)/1000.0;
 #else
@@ -426,41 +400,9 @@ static double sMinorIntervalSeconds = 3.0;
 #endif
 static double sMinorIntervalLastCollect = 0.0;
 static bool   sMinorIntervalParsed = false;
-// Cadence floor: collections are pointless while the heap is still small
-// (boot phase) - the regular cadence only starts above this used-bytes size.
+// Collections are pointless while the heap is still small (boot phase) - the
+// regular cadence only starts above this used-bytes size.
 static const size_t sMinorIntervalMinUsed = 64<<20;
-
-// [GC-STEP] Budgeted, resumable collection (attempt-then-abandon): a proactive
-// collect whose mark drain exceeds the frame budget suspends with the mark
-// chunk chain resident, and the frame loop resumes it next frame until the
-// graph converges; only the completing attempt sweeps and retunes.
-// v2 lifecycle rules (v1 crashed with dangling worklist entries):
-//   - no sweep runs while a cycle is suspended (sweep gated on markDone), so
-//     resident entries always reference allocated objects;
-//   - a suspended cycle is never superseded/dropped: every collect resumes it
-//     (a major/compact request escalates it to full), so the resident worklist
-//     is always consumed by the same cycle that owns it;
-//   - mid-suspension allocations keep the nursery header (zero flags): the
-//     write barrier plus the per-step root re-scans cover them, no extra
-//     stamping (stamping the current id would skip-without-scanning).
-// Suspension requires the write barrier, so the mechanism is gated by
-// HXCPP_GC_GENERATIONAL; allocation-forced collects drain unbounded.
-// The cycle-active flag itself lives in namespace hx (gGcCycleActive) -
-// GC.h's write barrier reads it.
-static bool          sGcCycleFull = false;     // suspended cycle's mark type
-static double        sStepDeadlineSeconds = 0; // 0 = unbounded (drained per call)
-static double        sLastYieldTime = 0;       // frame-cadence self-measurement
-static double        sMinFrameInterval = 0;
-static double        sStepBudgetMaxSeconds = 0; // DEFAULT OFF (stable config).
-                                                // Budgeted suspension crashed in
-                                                // every tested build (v1/v2a/v2b/
-                                                // v3, 2026-11-29): a UAF family the
-                                                // GC.h barrier relaxation did not
-                                                // fully close.  Sets 0.5ms..2ms
-                                                // via HXCPP_GC_STEP_BUDGET_MS to
-                                                // re-enable for experiments.
-                                                // Collects stay atomic by default.
-static bool          sStepBudgetParsed = false;
 
 #ifdef HXCPP_GC_MOVING
 // Just not sure what this shold be
@@ -493,18 +435,9 @@ static size_t sgMaximumFreeSpace = 1024 * 1024 * 1024;
 
 //#define HXCPP_GC_SUMMARY
 
-// [GEN-TEST] Verify pass (missed-mark counting) - was ON for the crash-hunt
-// (proved ~1900 escapes/34 minors pre-fix, 0 post-fix).  It DOUBLES the mark
-// cost, so it is OFF for the performance-validation build.
-// >>> REMOVE together with the HXCPP_GC_GENERATIONAL define in hxcpp.h. <<<
-// #define HXCPP_GC_VERIFY
-
+// Verify pass: re-walks the marked heap and traps on mark/row inconsistencies.
+// Roughly doubles collect cost - diagnostics only, off by default.
 //#define HXCPP_GC_VERIFY
-// [GC-STEP R1] Verify pass ON for the incremental-fix round: every completed
-// mark re-runs a full verify mark (escapedNursery / missedAlloc counters ->
-// gc_perf.log "genverify" line).  Doubles mark cost - experiment tree only,
-// remove when the first round closes.
-#define HXCPP_GC_VERIFY
 //#define HX_GC_VERIFY_ALLOC_START
 //#define SHOW_MEM_EVENTS
 //#define SHOW_MEM_EVENTS_VERBOSE
@@ -551,54 +484,8 @@ bool hxInWatchList(void *watch)
    #define HXCPP_GC_SUMMARY
 #endif
 
-#if GC_LOG_ON
-// [CRASH-7072-leak] Ring buffer of the last 64 remembered-patch victims: when
-// verify traps on a "plain current id + unmarked row" allocation, checking
-// whether the victim was recently patched tells us whether the head came from
-// the patch (5776) or from a mark walk.  Gated by GC_LOG_ON (not
-// HX_GC_VERIFY_GENERATIONAL) because both the writer and the reader are.
-static void *sgPatchTrace[64];
-static int sgPatchTracePos = 0;
-#endif
-
 #ifdef HX_GC_VERIFY_GENERATIONAL
 static bool sGcVerifyGenerational = false;
-// [GEN-TEST] Per-collect missed-mark counters, reset before the verify mark
-// and logged to gc_perf.log after it.  Atomic because the verify mark runs
-// on the parallel mark workers.
-static volatile int sgVerifyEscapedNursery = 0;
-static volatile int sgVerifyMissedAlloc = 0;
-// [GEN-TEST] Class/size breakdown of escaped objects: which TYPES the minor
-// misses.  cls = hx::Class_obj ptr for object escapes, 0 + size for raw allocs.
-struct GcEscapeSlot { void *cls; void *addr; int size; int count; };
-#define GC_ESCAPE_SLOTS 64
-static GcEscapeSlot sgEscapes[GC_ESCAPE_SLOTS];
-static int sgEscapeCount = 0;
-static volatile int sgEscapeLock = 0;
-
-static void gcEscapeRecord(void *inCls, int inSize, void *inAddr)
-{
-   while (_hx_atomic_compare_exchange(&sgEscapeLock, 0, 1) != 0) { }
-   for(int i=0;i<sgEscapeCount;i++)
-   {
-      if (sgEscapes[i].cls==inCls && sgEscapes[i].size==inSize)
-      {
-         sgEscapes[i].count++;
-         if (!sgEscapes[i].addr) sgEscapes[i].addr = inAddr;
-         sgEscapeLock = 0;
-         return;
-      }
-   }
-   if (sgEscapeCount < GC_ESCAPE_SLOTS)
-   {
-      sgEscapes[sgEscapeCount].cls = inCls;
-      sgEscapes[sgEscapeCount].addr = inAddr;
-      sgEscapes[sgEscapeCount].size = inSize;
-      sgEscapes[sgEscapeCount].count = 1;
-      sgEscapeCount++;
-   }
-   sgEscapeLock = 0;
-}
 #endif
 
 
@@ -1833,7 +1720,7 @@ struct BlockDataInfo
    #endif
 
    #ifdef HXCPP_GC_VERIFY
-   void verify(const char *inWhere, hx::QuickVec<hx::Object*> *inRemembered)
+   void verify(const char *inWhere)
    {
       for(int i=IMMIX_HEADER_LINES;i<IMMIX_LINES;i++)
       {
@@ -1841,62 +1728,17 @@ struct BlockDataInfo
             if (allocStart[i] & (1<<j))
             {
                unsigned int header = *(unsigned int *)( (char *)mPtr + i*IMMIX_LINE_LEN + j*4 );
-               // [CRASH-19400] A REMEMBERED-stamped container (barrier-stamped
-               // in the suspension window, queued for the next re-scan via
-               // copyPointers) legitimately has its id bits set while its rows
-               // are not yet walked.  IMMIX_ALLOC_MARK_ID (0x3f000000) does not
-               // include the remembered bit (0x40 -> int bit 0x40000000), so the
-               // old test mistook that legal state for a head/row inconsistency.
-               // Skip remembered containers here: a truly walked container has
-               // its remembered bit cleared when MarkAllocUnchecked rewrites the
-               // plain id into the header, so real head/row mismatches still trip.
-               if ((header & IMMIX_ALLOC_MARK_ID) == hx::gMarkID && !(header & (HX_GC_REMEMBERED<<24)))
+               if ((header & IMMIX_ALLOC_MARK_ID) == hx::gMarkID )
                {
                   int rows = header & IMMIX_ALLOC_ROW_COUNT;
                   if (rows==0)
                   {
-                     // [CRASH-19400] printf goes to a console a GUI build does
-                     // not have - route through GCPerfLog so the diagnosis
-                     // actually lands in gc_perf.log.  Full header + address:
-                     // the id|REMEMBERED bit tells us whether the victim was
-                     // barrier-stamped-but-never-consumed (id|0x40) vs
-                     // remembered-patch-polluted (plain id) vs something else.
-                     #if GC_LOG_ON
-                     GCPerfLog("BAD ROW0 %s hdr=%08x at=%p t=%d", inWhere,
-                        header, (char *)mPtr + i*IMMIX_LINE_LEN + j*4, sgTimeToNextTableUpdate);
-                     #endif
-                     printf("BAD ROW0 %s hdr=%08x\n", inWhere, header);
+                     printf("BAD ROW0 %s\n", inWhere);
                      DebuggerTrap();
                   }
                   for(int r=0;r<rows;r++)
                      if (!mPtr->mRowMarked[r+i])
                      {
-                        // [CRASH-26332] hdr=1a001602: plain current id, no
-                        // REMEMBERED bit, row unmarked.  Two candidates:
-                        //  (a) remembered patch (5714) wrote the head, mark
-                        //      never reached the container (dead or missed);
-                        //  (b) something else.  Probe mRememberedSet: a hit
-                        //      confirms (a)'s pipeline; a miss means the
-                        //      container was barrier-stamped but its chunk
-                        //      entry never made it into the set.
-                        void *victim = (char *)mPtr + i*IMMIX_LINE_LEN + j*4 + 4;
-                        int inSet = 0;
-                        if (inRemembered)
-                           for(int q=0;q<inRemembered->size();q++)
-                              if ((void*)(*inRemembered)[q] == victim) { inSet=1; break; }
-                        int patchHit = 0;
-                        #if GC_LOG_ON
-                        for(int q=0;q<64;q++)
-                           if (sgPatchTrace[q] == victim) { patchHit=1; break; }
-                        #endif
-                        #if GC_LOG_ON
-                        unsigned int asCur = allocStart[i];
-                        unsigned int asNext = (i+1<IMMIX_LINES) ? allocStart[i+1] : 0;
-                        unsigned int *rowBase = (unsigned int *)((char *)mPtr + i*IMMIX_LINE_LEN);
-                        GCPerfLog("Unmarked row %dx %d/%d %s hdr=%08x at=%p inRemembered=%d patchTrace=%d starts=%08x/%08x prevHdr=%08x nextHdr=%08x t=%d",
-                           i, r, rows, inWhere, header, victim, inSet, patchHit, asCur, asNext,
-                           j>0 ? rowBase[j-1] : 0, j<31 ? rowBase[j+1] : 0, sgTimeToNextTableUpdate);
-                        #endif
                         printf("Unmarked row %dx %d/%d %s, t=%d!\n", i, r, rows, inWhere,sgTimeToNextTableUpdate);
                         DebuggerTrap();
                      }
@@ -2060,11 +1902,10 @@ struct GlobalChunks
       #endif
 
       // Wake check: only lock when some thread is actually sleeping.  The
-      // unconditional lock (which guarded against a theoretical job-orphaning
-      // race inherited from the incremental-GC investigation) costs 8-12% of
-      // drain on stock STW marking, where sLazyThreads is false for the whole
-      // parallel phase.  The last-chance processList re-check in
-      // popJobOrFinish stays as the safety net.
+      // unconditional lock guarded only a theoretical job-orphaning race and
+      // costs 8-12% of drain on stock STW marking, where sLazyThreads is
+      // false for the whole parallel phase.  The last-chance processList
+      // re-check in popJobOrFinish stays as the safety net.
       if (MAX_GC_THREADS>1 && sLazyThreads)
       {
          std::lock_guard<std::mutex> l(sThreadPoolLock);
@@ -2340,9 +2181,9 @@ public:
     // Census ownership tracking: the object whose __Mark is currently running
     // on this marker thread (0 while scanning GC roots).  Objects first
     // reached from a member visit of that object are attributed to it in the
-    // census (gcCensusRecord below).  Public: the free mark-visitor functions
-    // (MarkObjectAllocUnchecked / MarkObjectArray) read it via their context
-    // argument.  Only touched while sCensusActive.
+    // census (gcCensusRecord below), and to the debug mark trace.  Public: the
+    // free mark-visitor functions (MarkObjectAllocUnchecked/MarkObjectArray)
+    // read it via their context argument.
     hx::Object *mCensusOwner;
     // Census chain-2: the object that referenced mCensusOwner (owner's owner),
     // so the dump can resolve chains like Map -> closure -> animation.
@@ -2453,19 +2294,11 @@ public:
        marking = 0;
     }
 
-    // [GC-STEP] Drains the mark worklist.  With inDeadlineSeconds > 0 (budgeted
-    // attempts), returns false once the clock passes the deadline, leaving the
-    // chunk chain resident for the next step; unbounded calls (default 0) and
-    // completed drains return true.
-    bool processMarkStack(double inDeadlineSeconds = 0)
+    // Drains the mark worklist.
+    void processMarkStack()
     {
-       int stepCheckCounter = 0;
        while(true)
        {
-          if (inDeadlineSeconds > 0 && (++stepCheckCounter & 15) == 0 &&
-              __hxcpp_time_stamp() > inDeadlineSeconds)
-             return false;
-
           if (!marking || !marking->count)
           {
              #ifdef HX_MULTI_THREAD_MARKING
@@ -2481,13 +2314,13 @@ public:
                    std::lock_guard<std::mutex> l(sThreadPoolLock);
                    sGlobalChunks.completeThreadLocked(mThreadId);
                 }
-                return true;
+                return;
              }
              #endif
 
              marking = sGlobalChunks.popJobOrFinish(marking,mThreadId);
              if (!marking)
-                return true;
+                return;
 
              if (marking->count==MarkChunk::OBJ_ARRAY_JOB)
              {
@@ -2501,10 +2334,6 @@ public:
 
           while(marking)
           {
-             if (inDeadlineSeconds > 0 && (++stepCheckCounter & 15) == 0 &&
-                 __hxcpp_time_stamp() > inDeadlineSeconds)
-                return false;
-
              hx::Object *obj = marking->pop();
              if (obj)
              {
@@ -2531,7 +2360,6 @@ public:
                 break;
           }
        }
-       return true;
     }
 };
 
@@ -2619,11 +2447,7 @@ void MarkAllocUnchecked(void *inPtr,hx::MarkContext *__inCtx)
       if (sGcVerifyGenerational)
       {
          printf("Nursery alloc escaped generational collection %p\n", inPtr);
-         {
-            unsigned int eflags = *((unsigned int *)(((size_t)inPtr)-sizeof(int)));
-            gcEscapeRecord(0, (int)(eflags & 0xffff), inPtr);
-         }
-         _hx_atomic_add(&sgVerifyEscapedNursery, 1);
+         DebuggerTrap();
       }
       #endif
 
@@ -2669,7 +2493,7 @@ void MarkAllocUnchecked(void *inPtr,hx::MarkContext *__inCtx)
       if (sGcVerifyGenerational && ((unsigned char *)inPtr)[HX_ENDIAN_MARK_ID_BYTE] != gPrevByteMarkID)
       {
          printf("Alloc missed int generational collection %p\n", inPtr);
-         _hx_atomic_add(&sgVerifyMissedAlloc, 1);
+         DebuggerTrap();
       }
       #endif
       ((unsigned char *)inPtr)[HX_ENDIAN_MARK_ID_BYTE] = gByteMarkID;
@@ -2715,8 +2539,7 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
          if (sGcVerifyGenerational)
          {
             printf("Nursery object escaped generational collection %p\n", inPtr);
-            gcEscapeRecord((void*)inPtr->__GetClass().GetPtr(), 0, inPtr);
-            _hx_atomic_add(&sgVerifyEscapedNursery, 1);
+            DebuggerTrap();
          }
       #endif
 
@@ -2781,6 +2604,7 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
          sObjectMarks++;
          #endif
 
+         #ifdef HXCPP_GC_CENSUS
          if (sCensusActive)
          {
             void *ownerCls = 0;
@@ -2791,6 +2615,7 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
                chain2Cls = __inCtx->mCensusChain2->__GetClass().GetPtr();
             gcCensusRecord(inPtr->__GetClass().GetPtr(), (int)rows * IMMIX_LINE_LEN, ownerCls, chain2Cls);
          }
+         #endif
 
          #ifdef HXCPP_DEBUG
             if (gCollectTrace && gCollectTrace==inPtr->__GetClass().GetPtr())
@@ -2836,13 +2661,14 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
          sAllocMarks++;
          #endif
          // Raw (non-container) block allocs, e.g. string buffers: aggregate
-         // bytes only, they have no class.  Completes the byte split:
-         // largeBytes (native log) + rawBytes + census object bytes ~= used.
+         // bytes only, they have no class.
+         #ifdef HXCPP_GC_CENSUS
          if (sCensusActive)
          {
             _hx_atomic_add(&sCensusRawCount, 1);
             _hx_atomic_add(&sCensusRawBytes, (int)rows * IMMIX_LINE_LEN);
          }
+         #endif
       }
 
    // MARK_ROWS_UNCHECKED_END
@@ -4185,14 +4011,13 @@ public:
 
    bool allowMoreBlocks()
    {
-      // [GEN-TEST-FIX] Generational mode previously refused heap growth
-      // (return sGcMode==gcmFull), which pinned the heap at its ceiling and
-      // made every allocation frame trigger a minor collect during gameplay:
-      // measured ~200 minors/s (= one STW pause per frame, ~300ms/s = 30% of
-      // wall time in GC) while the live set only grew ~1.1MB/s.  Allow growth
-      // here as in full mode - it is still bounded by sWorkingMemorySize in
-      // GetFreeBlock, and the adaptive full-collect cycle reclaims the old
-      // generation periodically.
+      // Generational mode used to refuse heap growth (return sGcMode==gcmFull),
+      // which pinned the heap at its ceiling and made every allocation frame
+      // trigger a minor collect during gameplay: measured ~200 minors/s (= one
+      // STW pause per frame, ~30% of wall time in GC) while the live set only
+      // grew ~1.1MB/s.  Allow growth here as in full mode - it is still bounded
+      // by sWorkingMemorySize in GetFreeBlock, and the adaptive full-collect
+      // cycle reclaims the old generation periodically.
       return true;
    }
 
@@ -4204,8 +4029,8 @@ public:
 
    BlockDataInfo *GetFreeBlock(int inRequiredBytes, hx::ImmixAllocator *inAlloc)
    {
-      // Proactive safepoint trigger: heap past 60% of its target -> the frame
-      // loop collects at the next frame boundary.
+      // Proactive trigger: heap past 60% of its target -> the frame loop
+      // collects at the next frame boundary.
       if (!sGcSoftPending && sSoftTriggerRows && mCurrentRowsInUse > sSoftTriggerRows)
          sGcSoftPending = 1;
 
@@ -5328,25 +5153,14 @@ public:
    double tMarkLocal;
    double tMarkLocalEnd;
    double tMarked;
-   // [GC-STEP] inDeadlineSeconds budgets this attempt's mark drain (0 =
-   // unbounded).  outDone=false means the drain (or the weak-hash fixpoint)
-   // exceeded the budget: the mark chunk chain stays resident and the cycle
-   // continues at the next frame boundary; the caller must then skip the
-   // sweep/retune (nothing has been reclaimed yet).
-   void MarkAll(bool inGenerational, double inDeadlineSeconds, bool &outDone)
+   void MarkAll(bool inGenerational)
    {
       // Fine-grained mark breakdown for perf tuning (GCPerfLog -> gc_perf.log).
       // __hxcpp_time_stamp() is a cheap monotonic clock; the stamps themselves
       // are only read when a log line is emitted, so overhead is negligible.
       double mT0 = GC_TIMESTAMP();
       double mT1 = mT0, mT2 = mT0, mT3 = mT0, mT4 = mT0, mT5 = mT0, mT6 = mT0, mT7 = mT0;
-      outDone = false;
 
-      // [GC-STEP] mark-id bump and row/block mark resets run once per cycle
-      // (guarded by the cycle flag): a resumed step must keep both the id and
-      // the partially-set row marks exactly as the previous attempt left them.
-      if (!gGcCycleActive)
-      {
       if (!inGenerational)
       {
          hx::gPrevByteMarkID = hx::gByteMarkID;
@@ -5386,7 +5200,6 @@ public:
          #endif
          ClearBlockMarks();
       }
-      }
 
       MEM_STAMP(tMarkInit);
       mT1 = GC_TIMESTAMP(); // init: mark-id switch + ClearRowMarks
@@ -5403,25 +5216,18 @@ public:
       hx::MarkClassStatics(&mMarker);
 
       #ifdef HXCPP_GC_GENERATIONAL
-      // [GEN-TEST-FIX] Design-flaw fix (present in upstream hxcpp too): the
-      // remembered set records old objects that received young pointers, but
-      // Collect() only PATCHES their mark byte to the current id (clearing the
-      // REMEMBERED bit) without ever re-tracing them.  The sticky-skip test
+      // Design-flaw fix (present in upstream hxcpp too): the remembered set
+      // records old objects that received young pointers, but Collect() only
+      // PATCHES their mark byte to the current id (clearing the REMEMBERED
+      // bit) without ever re-tracing them.  The sticky-skip test
       // (header & gPrevMarkIdMask) then treats them as already-marked during
       // the minor, so every young object reachable ONLY through a remembered
-      // object was missed (measured: ~1900 escapes across 34 minors, gc_perf
-      // genverify lines).  Pushing them onto the mark stack here (Unchecked =
+      // object was missed.  Pushing them onto the mark stack here (Unchecked =
       // no skip test) traces their subtrees; old children are still skipped by
       // the sticky test, so only the young frontier is walked.  For full
       // collects this is redundant but harmless (idempotent marking).
-      // [STEP-EXPLOSION] Dedup gate: copyPointers yields one entry per barrier
-      // stamp (the same container many times in a suspension window), and the
-      // unconditional walk re-traced the whole subtree per duplicate entry -
-      // step totals exploded 1ms -> 2885ms (the 2-second hitch).  Gating on
-      // the REMEMBERED bit makes the first entry clear the bit and trace once;
-      // repeated entries self-skip.  Lives in MarkAll (after mMarker.init())
-      // on purpose - the Collect-init attempt crashed on an uninitialized
-      // marking chunk.
+      // The REMEMBERED bit doubles as the dedup gate: the first entry clears
+      // it and traces once, repeated entries self-skip.
       if (mRememberedSet.size())
          for(int i=0;i<mRememberedSet.size();i++)
          {
@@ -5432,9 +5238,6 @@ public:
             if (markByte & HX_GC_REMEMBERED)
             {
                markByte = gByteMarkID;
-               #if GC_LOG_ON
-               sgPatchTrace[sgPatchTracePos++ & 63] = obj;
-               #endif
                hx::MarkObjectAllocUnchecked(obj, &mMarker);
             }
          }
@@ -5510,33 +5313,19 @@ public:
       MEM_STAMP(tMarkLocalEnd);
       mT5 = GC_TIMESTAMP(); // local stacks
 
-      bool drainDone = false;
       #ifdef HX_MULTI_THREAD_MARKING
-      if (inDeadlineSeconds > 0)
-      {
-         // [GC-STEP] budgeted attempt: single-threaded drain (a parallel mark
-         // cannot be paused mid-flight), chunk chain left resident on timeout.
-         drainDone = mMarker.processMarkStack(inDeadlineSeconds);
-      }
-      else
-      {
-         mMarker.releaseJobs();
+      mMarker.releaseJobs();
 
-         // Unleash the workers...
-         StartThreadJobs(tpjMark, MAX_GC_THREADS, true);
-         drainDone = true;
-      }
+      // Unleash the workers...
+      StartThreadJobs(tpjMark, MAX_GC_THREADS, true);
       #else
-      drainDone = mMarker.processMarkStack(inDeadlineSeconds);
+      mMarker.processMarkStack();
       #endif
 
 
 
       MEM_STAMP(tMarked);
       mT6 = GC_TIMESTAMP(); // parallel/serial mark stack drain
-
-      if (!drainDone)
-         return; // [GC-STEP] suspend - outDone stays false, caller suspends
 
       hx::FindZombies(mMarker);
 
@@ -5557,21 +5346,10 @@ public:
          if (markedWeakValue)
          {
             #ifdef HX_MULTI_THREAD_MARKING
-            if (inDeadlineSeconds > 0)
-            {
-               // [GC-STEP] the fixpoint is monotone (only marks), so it can
-               // suspend and restart from scratch at the next step.
-               if (!mMarker.processMarkStack(inDeadlineSeconds))
-                  return;
-            }
-            else
-            {
-               mMarker.releaseJobs();
-               StartThreadJobs(tpjMark, MAX_GC_THREADS, true);
-            }
+            mMarker.releaseJobs();
+            StartThreadJobs(tpjMark, MAX_GC_THREADS, true);
             #else
-            if (!mMarker.processMarkStack(inDeadlineSeconds))
-               return;
+            mMarker.processMarkStack();
             #endif
          }
       }
@@ -5597,7 +5375,7 @@ public:
 
       #ifdef HXCPP_GC_VERIFY
       for(int i=0;i<mAllBlocks.size();i++)
-         mAllBlocks[i]->verify("After mark", &mRememberedSet);
+         mAllBlocks[i]->verify("After mark");
       #endif
 
       #ifdef HX_WATCH
@@ -5607,8 +5385,6 @@ public:
          GCLOG(" ******** is marked  : %d\n", (((unsigned char *)(*watch))[HX_ENDIAN_MARK_ID_BYTE]== gByteMarkID));
       }
       #endif
-
-      outDone = true;
    }
 
 
@@ -5666,26 +5442,6 @@ public:
       STAMP(t0)
       double tPerf0 = GC_TIMESTAMP();
 
-      // [GC-STEP] one-shot budget: the yieldpoint sets it for proactive
-      // attempts; every Collect drains it immediately, so allocation-forced
-      // calls (which must free memory now) always run unbounded.  Stepping
-      // needs the write barrier - without it, inter-step graph writes could
-      // not be caught, so only generational builds step.
-      // [GC-STEP-V2] no supersede: a suspended cycle is always finished by
-      // resuming it here - a major/compact request escalates it to full
-      // instead of dropping it.  Dropping the cycle (v1) left its resident
-      // worklist entries to dangle across this collect's sweep.
-      #ifdef HXCPP_GC_GENERATIONAL
-      double drainDeadline = sStepDeadlineSeconds;
-      sStepDeadlineSeconds = 0;
-      bool gcStepResume = (gGcCycleActive != 0);
-      if (gcStepResume && (inMajor || inForceCompact))
-         sGcCycleFull = true;
-      #else
-      double drainDeadline = 0;
-      bool gcStepResume = false;
-      #endif
-
       // We are the collector - all must wait for us
       LocalAllocator *this_local = 0;
       #ifndef HXCPP_SINGLE_THREADED_APP
@@ -5740,22 +5496,17 @@ public:
       #ifdef HXCPP_GC_GENERATIONAL
       bool compactSurviors = false;
 
-      // [GC-STEP] resumed cycles collect the barrier's referrer chunks too:
-      // inter-step field writes into marked containers must be re-traced no
-      // matter which mark type the suspended cycle uses.
-      if (sGcMode==gcmGenerational || gcStepResume)
+      // Fold the barrier's per-thread referrer chunks into the global chain
+      // before reading it: they hold the edges written since the last collect.
+      if (sGcMode==gcmGenerational)
       {
          for(int i=0;i<mLocalAllocs.size();i++)
          {
             hx::StackContext *ctx = (hx::StackContext *)mLocalAllocs[i];
-            // [CRASH-21136] mOldReferrers can be NULL here: a thread attaching
-            // or detaching under gThreadStateChangeLock while this collect's
-            // init runs (AddLocal/RemoveLocal vs the re-arm window), or a
-            // chunk-alloc shortfall at re-arm time (6368 has no null check).
-            // gc-crash-21136 died exactly on this dereference (rcx=0 at
-            // Collect+0x2f2, cmp [rcx],0).  Guard it; pushReferrer() is
-            // already null-safe (StackContext.h), so a NULL here only means
-            // this thread's inter-step edges ride the next re-arm.
+            // mOldReferrers can be NULL: a thread attaching or detaching under
+            // gThreadStateChangeLock while this collect's init runs, or an
+            // empty freelist at re-arm time.  pushReferrer() is null-safe, so
+            // a NULL here only means that thread's edges ride the next re-arm.
             if (ctx->mOldReferrers)
             {
                if( ctx->mOldReferrers->count )
@@ -5768,224 +5519,42 @@ public:
       }
 
       mRememberedSet.clear();
-      // [GC-STEP] a resumed cycle keeps the mark type it started with (an
-      // escalated minor becomes a full cycle mid-flight).
-      if (gcStepResume)
-         generational = !sGcCycleFull;
-      else
+      generational = !inMajor && !inForceCompact && sGcMode == gcmGenerational;
+      if (sGcMode==gcmGenerational)
       {
-         generational = !inMajor && !inForceCompact && sGcMode == gcmGenerational;
-         sGcCycleFull = !generational;
-      }
-      if (sGcMode==gcmGenerational || gcStepResume)
-      {
-         // [CRASH-7072-leak] Always retire the chunk chain (andFree=true).
-         // The old "!generational" (minor keeps entries) was fine upstream,
-         // where barrier stamps only happen inside the STW collect; with the
-         // suspension window, minor collects leave entries parked across
-         // sweeps, and every later collect then patches (head=plain current
-         // id) and force-walks containers that are already dead - resurrecting
-         // them once per cycle (measured: 7.6 GB dump, "gets laggy over
-         // time") and poisoning verify with "plain id + unmarked row".
-         // [STEP-EXPLOSION] The dedup + force-walk lives in MarkAll (where
-         // mMarker is initialized); here we only retire the chain.
+         // Retire the chunk chain (andFree=true) on every collect.  The chain
+         // is re-populated by the write barrier; entries left parked across
+         // sweeps would be patched (head = plain current id) and force-walked
+         // again every cycle, keeping already-dead containers alive.
          hx::sGlobalChunks.copyPointers(mRememberedSet,true);
       }
       #endif
 
       STAMP(t1)
 
-      bool markDone;
-      MarkAll(generational, drainDeadline, markDone);
-
-      #ifdef HXCPP_GC_GENERATIONAL
-      // [GC-STEP] a completing attempt retires the cycle here so the verify
-      // pass below runs a fresh full mark; a suspended one retires after the
-      // sweep section (the escalation re-mark can flip markDone back to false).
-      if (markDone)
-         gGcCycleActive = 0;
-      #endif
+      MarkAll(generational);
 
       #ifdef HX_GC_VERIFY_GENERATIONAL
-      // [GC-STEP] verify only completed marks: a suspended mark is
-      // intentionally partial; the completing attempt re-checks everything.
-      if (markDone)
       {
          #ifdef SHOW_MEM_EVENTS
          GCLOG("verify generational [\n");
          #endif
-         sgVerifyEscapedNursery = 0;
-         sgVerifyMissedAlloc = 0;
-         sgEscapeCount = 0;
          sGcVerifyGenerational = true;
          sgTimeToNextTableUpdate--;
-         { bool verifyDone; MarkAll(false,0.0,verifyDone); }
+         MarkAll(false);
          sGcVerifyGenerational = false;
-         // [GEN-TEST] Log the missed-mark counts for this collect.  A non-zero
-         // count means the generational minor missed live objects (rescued by
-         // this verify pass before the sweep - the counts are the evidence).
-         char escBuf[512];
-         int eo = 0;
-         for(int i=0;i<sgEscapeCount && eo<460;i++)
-         {
-            char nameBuf[96];
-            nameBuf[0] = 0;
-            if (sgEscapes[i].cls)
-            {
-               hx::Class_obj *co = (hx::Class_obj*)sgEscapes[i].cls;
-               if (co && co->mName.utf8_str())
-                  snprintf(nameBuf, sizeof(nameBuf), "%s", co->mName.utf8_str());
-               else
-                  snprintf(nameBuf, sizeof(nameBuf), "(no name)");
-            }
-            else
-               snprintf(nameBuf, sizeof(nameBuf), "alloc(sz%d)", sgEscapes[i].size);
-            eo += snprintf(escBuf+eo, sizeof(escBuf)-eo, " %s=%d", nameBuf, sgEscapes[i].count);
-         }
-         escBuf[eo] = 0;
-         GCPerfLog("genverify remembered=%d escapedNursery=%d missedAlloc=%d generational=%d esc:%s",
-            (int)mRememberedSet.size(), sgVerifyEscapedNursery, sgVerifyMissedAlloc,
-            (int)generational, escBuf);
-
-         // [GEN-TEST] One-shot owner scan: after the verify mark, every live
-         // allocation is marked with the current id, so a raw word-scan over
-         // live allocations finds exactly who holds pointers to the escaped
-         // objects.  Runs once per process, at the first big escape burst.
-         static bool sEscapeOwnerRan = false;
-         if (sgVerifyEscapedNursery >= 50 && !sEscapeOwnerRan && sgEscapeCount > 0)
-         {
-            sEscapeOwnerRan = true;
-            void *tblAddr[256];
-            int tblIdx[256];
-            for(int h=0;h<256;h++) tblAddr[h]=0;
-            int nT = sgEscapeCount < 48 ? sgEscapeCount : 48;
-            for(int i=0;i<nT;i++)
-            {
-               if (!sgEscapes[i].addr) continue;
-               int h = (int)(((size_t)sgEscapes[i].addr) >> 4) & 255;
-               while (tblAddr[h]) h = (h+1)&255;
-               tblAddr[h] = sgEscapes[i].addr;
-               tblIdx[h] = i;
-            }
-            char ownerDesc[64][96];
-            bool ownerFound[64];
-            for(int i=0;i<GC_ESCAPE_SLOTS;i++) { ownerFound[i]=false; ownerDesc[i][0]=0; }
-
-            for(int b=0;b<mAllBlocks.size() && !sgThreadPoolAbort;b++)
-            {
-               BlockDataInfo *bi = mAllBlocks[b];
-               if (bi->isEmpty()) continue;
-               unsigned char *rowMarked = bi->mPtr->mRowMarked;
-               for(int r=IMMIX_HEADER_LINES;r<IMMIX_LINES;r++)
-               {
-                  if (!rowMarked[r]) continue;
-                  unsigned int starts = bi->allocStart[r];
-                  if (!starts) continue;
-                  unsigned char *row = bi->mPtr->mRow[r];
-                  for(int i=0;i<32;i++)
-                  {
-                     int pos = i<<2;
-                     if (!(starts & (1<<i))) continue;
-                     unsigned int hdr = *(unsigned int *)(row+pos);
-                     if ((hdr & IMMIX_ALLOC_MARK_ID) != hx::gMarkID) continue;
-                     char *base = (char *)row+pos+4;
-                     int sz = (hdr & IMMIX_ALLOC_SIZE_MASK) >> IMMIX_ALLOC_SIZE_SHIFT;
-                     if (sz<8) continue;
-                     for(char *w = base; w + 8 <= base + sz; w += 8)
-                     {
-                        void *pv = *(void **)w;
-                        if (!pv) continue;
-                        int h = (int)(((size_t)pv) >> 4) & 255;
-                        while (tblAddr[h])
-                        {
-                           if (tblAddr[h] == pv)
-                           {
-                              int ti = tblIdx[h];
-                              if (!ownerFound[ti])
-                              {
-                                 ownerFound[ti] = true;
-                                 if (hdr & IMMIX_ALLOC_IS_CONTAINER)
-                                 {
-                                    hx::Object *o = (hx::Object *)base;
-                                    hx::Class co = o->__GetClass();
-                                    if (co.GetPtr() && co.GetPtr()->mName.utf8_str())
-                                       snprintf(ownerDesc[ti], sizeof(ownerDesc[ti]), "obj:%s",
-                                          co.GetPtr()->mName.utf8_str());
-                                    else
-                                       snprintf(ownerDesc[ti], sizeof(ownerDesc[ti]), "obj:?");
-                                 }
-                                 else
-                                    snprintf(ownerDesc[ti], sizeof(ownerDesc[ti]), "alloc(sz%d)", sz);
-                              }
-                              break;
-                           }
-                           h = (h+1)&255;
-                        }
-                     }
-                  }
-               }
-            }
-            for(int i=0;i<mLargeList.size();i++)
-            {
-               unsigned int *blob = mLargeList[i];
-               int lsz = (int)(*blob);
-               char *base = (char *)(blob+2);
-               for(char *w = base; w + 8 <= base + lsz; w += 8)
-               {
-                  void *pv = *(void **)w;
-                  if (!pv) continue;
-                  int h = (int)(((size_t)pv) >> 4) & 255;
-                  while (tblAddr[h])
-                  {
-                     if (tblAddr[h] == pv)
-                     {
-                        int ti = tblIdx[h];
-                        if (!ownerFound[ti])
-                        {
-                           ownerFound[ti] = true;
-                           snprintf(ownerDesc[ti], sizeof(ownerDesc[ti]), "large(sz%d)", lsz);
-                        }
-                        break;
-                     }
-                     h = (h+1)&255;
-                  }
-               }
-            }
-            for(int i=0;i<nT;i++)
-            {
-               char tname[96];
-               tname[0] = 0;
-               if (sgEscapes[i].cls)
-               {
-                  hx::Class_obj *co = (hx::Class_obj*)sgEscapes[i].cls;
-                  if (co && co->mName.utf8_str())
-                     snprintf(tname, sizeof(tname), "%s", co->mName.utf8_str());
-                  else
-                     snprintf(tname, sizeof(tname), "(no name)");
-               }
-               else
-                  snprintf(tname, sizeof(tname), "alloc(sz%d)", sgEscapes[i].size);
-               GCPerfLog("escape-owner tgt=%s addr=%p owner=%s",
-                  tname, sgEscapes[i].addr, ownerFound[i] ? ownerDesc[i] : "(none found)");
-            }
-         }
          #ifdef SHOW_MEM_EVENTS
          GCLOG("] verify generational\n");
          #endif
       }
       #endif
 
+
       STAMP(t2)
       double tPerfMark = GC_TIMESTAMP();
 
 
       // Sweep blocks
-
-      // [GC-STEP] sweep/retune run only when the mark completed; a suspended
-      // cycle skips straight down to the suspend block (nothing has been
-      // reclaimed, so the mutator can keep allocating from the free list).
-      if (markDone)
-      {
 
       // Update table entries?  This needs to be done before the gMarkID count clocks
       //  back to the same number
@@ -6026,31 +5595,19 @@ public:
             #endif
 
             generational = false;
-            // [GC-STEP] if this re-mark suspends, the cycle resumes as a full
-            // cycle - the id was bumped here, absorbing the minor's state.
-            sGcCycleFull = true;
-            MarkAll(generational, drainDeadline, markDone);
+            MarkAll(generational);
 
-            if (markDone)
-            {
-               sgTimeToNextTableUpdate--;
-               full = sgTimeToNextTableUpdate<=0;
+            sgTimeToNextTableUpdate--;
+            full = sgTimeToNextTableUpdate<=0;
 
-               stats.clear();
-               reclaimBlocks(full,stats);
-            }
+            stats.clear();
+            reclaimBlocks(full,stats);
          }
       }
       else
       {
          reclaimBlocks(full,stats);
       }
-
-      // [GC-STEP] the escalation re-mark may have suspended - nothing below
-      // may run on a suspended cycle.
-      if (markDone)
-      {
-
 
       #ifdef HXCPP_GC_GENERATIONAL
       if (compactSurviors)
@@ -6302,15 +5859,15 @@ public:
       }
       else
       {
-         // [GEN-TEST-FIX] Thrash guard.  During heavy allocation phases the
-         // live set grows past the fixed soft trigger (60% of a frozen
-         // working-memory target), minors can no longer free anything, and
-         // every allocation frame re-triggered a collect - measured ~200
-         // minors/s = ~36% of wall time in STW during a whole PlayState
-         // session.  Grow the working memory (and the soft trigger with it)
-         // whenever the live set approaches the trigger; the adaptive
-         // full-collect cycle reclaims the old generation when the data dies
-         // and the non-generational branch rebalances the target back down.
+         // Thrash guard.  During heavy allocation phases the live set grows
+         // past the fixed trigger (60% of a frozen working-memory target),
+         // minors can no longer free anything, and every allocation frame
+         // re-triggered a collect - measured ~200 minors/s = ~36% of wall
+         // time in STW during a whole PlayState session.  Grow the working
+         // memory (and the trigger with it) whenever the live set approaches
+         // it; the adaptive full-collect cycle reclaims the old generation
+         // when the data dies and the non-generational branch rebalances the
+         // target back down.
          if (mRowsInUse + sSoftTriggerRows/8 >= sSoftTriggerRows)
          {
             sWorkingMemorySize = sWorkingMemorySize * 5 / 4;
@@ -6390,7 +5947,7 @@ public:
       mAllBlocksCount   = mAllBlocks.size();
       mCurrentRowsInUse = mRowsInUse;
 
-      // [GEN-CADENCE] last-collect timestamp for the yieldpoint time floor
+      // Timestamp for the yieldpoint's time floor.
       sMinorIntervalLastCollect = __hxcpp_time_stamp();
 
       #ifdef SHOW_MEM_EVENTS
@@ -6428,30 +5985,8 @@ public:
       sSpinCount = 0;
       #endif
 
-      } // [GC-STEP] post-escalation gate
-
-      } // [GC-STEP] sweep/retune only on completed marks
-
       #ifdef HXCPP_GC_GENERATIONAL
-      // [GC-STEP] budget out: suspend with the mark chunk chain resident - no
-      // sweep has run, so heap, free lists and mark state are exactly as the
-      // mutator left them.  The next frame boundary resumes the drain.
-      if (!markDone)
-      {
-         gGcCycleActive = 1;
-         #if GC_LOG_ON
-         GCPerfLog("t=%.2f step gen=%d total=%.3f used=%d blocks=%d",
-            tPerf0, (int)generational, (GC_TIMESTAMP()-tPerf0)*1000,
-            (int)MemUsage(), (int)mAllBlocks.size());
-         #endif
-      }
-
-      // Referrer chunks (HEAD form): re-armed only for generational mode.
-      // The v1 alloc-if-null (all modes) is Elimination-confirmed as the
-      // crash trigger (crashes with stepping inert, same crash point as the
-      // stepper builds); the stepper's suspension does not need it - the
-      // collect that suspends re-arms here (generational mode) and the
-      // resumed cycle drains at its init (gcStepResume gate above).
+      // Re-arm each thread's referrer chunk for the next collect.
       if (sGcMode==gcmGenerational)
          for(int i=0;i<mLocalAllocs.size();i++)
          {
@@ -6629,6 +6164,7 @@ public:
       return mLargeAllocated + (mRowsInUse<<IMMIX_LINE_BITS);
    }
 
+   #ifdef HXCPP_GC_CENSUS
    // Large-pool attribution for the census: walk the retained blobs (they
    // have no class - these are byte stores, big strings, audio PCM) and dump
    // a size histogram plus the biggest single blobs.  blob[0] is the size
@@ -6668,6 +6204,7 @@ public:
             fprintf(f," %.1f", topSize[t]/1048576.0);
       fprintf(f,"\n");
    }
+   #endif // HXCPP_GC_CENSUS
 
    bool IsAllBlock(BlockData *block)
    {
@@ -6736,8 +6273,8 @@ public:
    size_t mTotalAfterLastCollect;
    size_t mAllBlocksCount;
    double mGenerationalRetainEstimate;
-   // [GEN-TEST-FIX] Remembered objects collected in Collect(); traced as roots
-   // by MarkAll during generational (minor) marks.
+   // Remembered objects collected in Collect(); traced as roots by MarkAll
+   // during generational (minor) marks.
    hx::QuickVec<hx::Object *> mRememberedSet;
 
    hx::MarkContext mMarker;
@@ -7002,18 +6539,17 @@ public:
          GCLOG("Uncleaned referrers\n");
       }
 
-      // [CRASH-21136/21764] Allocate unconditionally.  sGcMode flips between
-      // gcmFull and gcmGenerational at every collect's retune (6275-6285), so
-      // a thread attached while sGcMode==gcmFull used to stay mOldReferrers==0
-      // for its whole life: the consumer loop then dereferenced NULL
-      // (gc-crash-21136, Collect+0x2f2) and pushReferrer() silently dropped
-      // every inter-step edge that thread wrote (StackContext.h's null check),
-      // which surfaced as 265 escapedNursery misses and the
-      // FlxCamera::clearDrawStack use-after-free (gc-crash-21764).  alloc()
-      // never returns null (new MarkChunk on empty freelist); an idle chunk in
-      // full mode is a few dozen bytes and its buffered edges are consumed by
-      // the first generational collect's init, which is exactly the rescue we
-      // want for edges written while the mode was full.
+      // Allocate unconditionally.  sGcMode flips between gcmFull and
+      // gcmGenerational at every collect's retune, so a thread attached while
+      // sGcMode==gcmFull would otherwise keep mOldReferrers==0 for its whole
+      // life: the consumer loop then dereferenced NULL and pushReferrer()
+      // silently dropped every edge that thread wrote (StackContext.h's null
+      // check), which surfaced as escapedNursery misses and a use-after-free
+      // in the display list.  alloc() never returns null (new MarkChunk on an
+      // empty freelist); an idle chunk in full mode is a few dozen bytes and
+      // its buffered edges are consumed by the first generational collect's
+      // init - exactly the rescue we want for edges written while the mode
+      // was full.
       mOldReferrers = hx::sGlobalChunks.alloc();
       #endif
 
@@ -8095,6 +7631,7 @@ Dynamic _hx_gc_freeze(Dynamic inObject)
 // Live-object census: one full collect with the census flag on, then dump the
 // per-class table (count + approx bytes) to gc_census.log.  Haxe side logs the
 // blob caches (bitmap/assets) into the same file around this call.
+#ifdef HXCPP_GC_CENSUS
 // Resolve a census class pointer to its Haxe class name (linear scan of the
 // census table - owners are always containers, hence always recorded there).
 static void gcCensusName(void *cls, char *buf, size_t bufn)
@@ -8276,6 +7813,11 @@ void __hxcpp_gc_census_dump()
    }
    fclose(f);
 }
+#else // HXCPP_GC_CENSUS
+void __hxcpp_gc_census_dump()
+{
+}
+#endif // HXCPP_GC_CENSUS
 
 void __hxcpp_spam_collects(int inEveryNCalls)
 {
@@ -8411,7 +7953,8 @@ void __hxcpp_gc_safe_point()
 // GC safepoint for the frame loop (called from lime's SDLApplication::Update,
 // before the start-of-frame sleep+busy-wait): runs a pending proactive
 // collection at a frame boundary - in the pacer's dead time - instead of
-// stalling an allocation mid-frame.  Cheap no-op when nothing is pending.
+// stalling an allocation mid-frame.  The collection itself is a normal,
+// complete one.  Cheap no-op when nothing is pending.
 void __hxcpp_gc_yieldpoint()
 {
    if (!sGlobalAlloc || !sgInternalEnable)
@@ -8426,60 +7969,12 @@ void __hxcpp_gc_yieldpoint()
          int ms = atoi(v);
          sMinorIntervalSeconds = ms>0 ? ms/1000.0 : 0.0;
       }
-      v = getenv("HXCPP_GC_STEP_BUDGET_MS");
-      if (v)
-      {
-         int ms = atoi(v);
-         sStepBudgetMaxSeconds = ms>0 ? ms/1000.0 : 0.0;
-      }
    }
 
-   double now = __hxcpp_time_stamp();
-
-   // [GC-STEP] self-measured frame cadence -> per-step budget: a quarter of
-   // the recent frame interval, clamped to [0.5ms, cap].  The cap defaults to
-   // 2ms; HXCPP_GC_STEP_BUDGET_MS overrides it (0 = disable stepping: every
-   // proactive collect then runs to completion, as the cadence-only build).
-   #ifdef HXCPP_GC_GENERATIONAL
-   double budget = 0;
-   if (sStepBudgetMaxSeconds > 0)
-   {
-      if (sLastYieldTime > 0)
-      {
-         double gap = now - sLastYieldTime;
-         if (gap > 0.0002 && gap < 0.25)
-            sMinFrameInterval = (sMinFrameInterval > 0)
-               ? sMinFrameInterval + (gap - sMinFrameInterval) * 0.1
-               : gap;
-      }
-      budget = sMinFrameInterval * 0.25;
-      if (budget < 0.0005)
-         budget = 0.0005;
-      if (budget > sStepBudgetMaxSeconds)
-         budget = sStepBudgetMaxSeconds;
-   }
-   sLastYieldTime = now;
-
-   // A suspended cycle continues at every frame boundary, whether or not the
-   // pressure/cadence triggers fire.  Pendings accrued while suspended are
-   // consumed-and-dropped here: the triggers re-fire naturally if the heap
-   // still warrants a collect.
-   if (gGcCycleActive)
-   {
-      int expected = 1;
-      _hx_atomic_compare_exchange(&sGcSoftPending, expected, 0);
-      sStepDeadlineSeconds = budget > 0 ? now + budget : 0;
-      CollectFromThisThread(false,false);
-      return;
-   }
-   #else
-   sLastYieldTime = now;
-   #endif
-
-   // [GEN-CADENCE] Time floor: also collect when the heap has gone longer
-   // than the cadence without a collection, even though the pressure trigger
-   // (60% of working memory) has not fired.  The used-heap floor skips the
-   // boot phase, where there is nothing meaningful to clean yet.
+   // Time floor: also collect when the heap has gone longer than the cadence
+   // without a collection, even though the pressure trigger (60% of working
+   // memory) has not fired.  The used-heap floor skips the boot phase, where
+   // there is nothing meaningful to clean yet.
    if (!sGcSoftPending && sMinorIntervalSeconds > 0 &&
        sGlobalAlloc->MemUsage() > sMinorIntervalMinUsed &&
        __hxcpp_time_stamp() - sMinorIntervalLastCollect > sMinorIntervalSeconds)
@@ -8488,10 +7983,6 @@ void __hxcpp_gc_yieldpoint()
    int expected = 1;
    if (_hx_atomic_compare_exchange(&sGcSoftPending, expected, 0) != expected)
       return;
-
-   #ifdef HXCPP_GC_GENERATIONAL
-   sStepDeadlineSeconds = budget > 0 ? now + budget : 0;
-   #endif
 
    CollectFromThisThread(false,false);
 }
