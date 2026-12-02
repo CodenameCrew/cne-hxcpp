@@ -83,7 +83,10 @@ static bool sGcCrashDumpRegistered = (GcRegisterCrashDumpFilter(), true);
   // Shipping/play default: no per-collect logging (gc_perf.log would grow
   // ~370MB/day of gameplay).  Set to 1 (or build with -DHXCPP_GC_PERF) when
   // diagnosing; the census path (gc_census.log) is independent of this.
-  #define GC_LOG_ON 0
+  // [GC-STEP R0] ON for the incremental-fix validation round (1.5 baselines +
+  // R1/R2 verification all need collect/marksplit/genverify lines).  Turn back
+  // to 0 when the first round closes.  Same exe for step-on/step-off states.
+  #define GC_LOG_ON 1
 #endif
 #if GC_LOG_ON
   #define GC_TIMESTAMP() __hxcpp_time_stamp()
@@ -497,9 +500,11 @@ static size_t sgMaximumFreeSpace = 1024 * 1024 * 1024;
 // #define HXCPP_GC_VERIFY
 
 //#define HXCPP_GC_VERIFY
-//#define PROFILE_COLLECT
-//#define PROFILE_THREAD_USAGE
-//#define HXCPP_GC_VERIFY
+// [GC-STEP R1] Verify pass ON for the incremental-fix round: every completed
+// mark re-runs a full verify mark (escapedNursery / missedAlloc counters ->
+// gc_perf.log "genverify" line).  Doubles mark cost - experiment tree only,
+// remove when the first round closes.
+#define HXCPP_GC_VERIFY
 //#define HX_GC_VERIFY_ALLOC_START
 //#define SHOW_MEM_EVENTS
 //#define SHOW_MEM_EVENTS_VERBOSE
@@ -546,6 +551,16 @@ bool hxInWatchList(void *watch)
    #define HXCPP_GC_SUMMARY
 #endif
 
+#if GC_LOG_ON
+// [CRASH-7072-leak] Ring buffer of the last 64 remembered-patch victims: when
+// verify traps on a "plain current id + unmarked row" allocation, checking
+// whether the victim was recently patched tells us whether the head came from
+// the patch (5776) or from a mark walk.  Gated by GC_LOG_ON (not
+// HX_GC_VERIFY_GENERATIONAL) because both the writer and the reader are.
+static void *sgPatchTrace[64];
+static int sgPatchTracePos = 0;
+#endif
+
 #ifdef HX_GC_VERIFY_GENERATIONAL
 static bool sGcVerifyGenerational = false;
 // [GEN-TEST] Per-collect missed-mark counters, reset before the verify mark
@@ -560,6 +575,7 @@ struct GcEscapeSlot { void *cls; void *addr; int size; int count; };
 static GcEscapeSlot sgEscapes[GC_ESCAPE_SLOTS];
 static int sgEscapeCount = 0;
 static volatile int sgEscapeLock = 0;
+
 static void gcEscapeRecord(void *inCls, int inSize, void *inAddr)
 {
    while (_hx_atomic_compare_exchange(&sgEscapeLock, 0, 1) != 0) { }
@@ -1817,7 +1833,7 @@ struct BlockDataInfo
    #endif
 
    #ifdef HXCPP_GC_VERIFY
-   void verify(const char *inWhere)
+   void verify(const char *inWhere, hx::QuickVec<hx::Object*> *inRemembered)
    {
       for(int i=IMMIX_HEADER_LINES;i<IMMIX_LINES;i++)
       {
@@ -1825,17 +1841,62 @@ struct BlockDataInfo
             if (allocStart[i] & (1<<j))
             {
                unsigned int header = *(unsigned int *)( (char *)mPtr + i*IMMIX_LINE_LEN + j*4 );
-               if ((header & IMMIX_ALLOC_MARK_ID) == hx::gMarkID )
+               // [CRASH-19400] A REMEMBERED-stamped container (barrier-stamped
+               // in the suspension window, queued for the next re-scan via
+               // copyPointers) legitimately has its id bits set while its rows
+               // are not yet walked.  IMMIX_ALLOC_MARK_ID (0x3f000000) does not
+               // include the remembered bit (0x40 -> int bit 0x40000000), so the
+               // old test mistook that legal state for a head/row inconsistency.
+               // Skip remembered containers here: a truly walked container has
+               // its remembered bit cleared when MarkAllocUnchecked rewrites the
+               // plain id into the header, so real head/row mismatches still trip.
+               if ((header & IMMIX_ALLOC_MARK_ID) == hx::gMarkID && !(header & (HX_GC_REMEMBERED<<24)))
                {
                   int rows = header & IMMIX_ALLOC_ROW_COUNT;
                   if (rows==0)
                   {
-                     printf("BAD ROW0 %s\n", inWhere);
+                     // [CRASH-19400] printf goes to a console a GUI build does
+                     // not have - route through GCPerfLog so the diagnosis
+                     // actually lands in gc_perf.log.  Full header + address:
+                     // the id|REMEMBERED bit tells us whether the victim was
+                     // barrier-stamped-but-never-consumed (id|0x40) vs
+                     // remembered-patch-polluted (plain id) vs something else.
+                     #if GC_LOG_ON
+                     GCPerfLog("BAD ROW0 %s hdr=%08x at=%p t=%d", inWhere,
+                        header, (char *)mPtr + i*IMMIX_LINE_LEN + j*4, sgTimeToNextTableUpdate);
+                     #endif
+                     printf("BAD ROW0 %s hdr=%08x\n", inWhere, header);
                      DebuggerTrap();
                   }
                   for(int r=0;r<rows;r++)
                      if (!mPtr->mRowMarked[r+i])
                      {
+                        // [CRASH-26332] hdr=1a001602: plain current id, no
+                        // REMEMBERED bit, row unmarked.  Two candidates:
+                        //  (a) remembered patch (5714) wrote the head, mark
+                        //      never reached the container (dead or missed);
+                        //  (b) something else.  Probe mRememberedSet: a hit
+                        //      confirms (a)'s pipeline; a miss means the
+                        //      container was barrier-stamped but its chunk
+                        //      entry never made it into the set.
+                        void *victim = (char *)mPtr + i*IMMIX_LINE_LEN + j*4 + 4;
+                        int inSet = 0;
+                        if (inRemembered)
+                           for(int q=0;q<inRemembered->size();q++)
+                              if ((void*)(*inRemembered)[q] == victim) { inSet=1; break; }
+                        int patchHit = 0;
+                        #if GC_LOG_ON
+                        for(int q=0;q<64;q++)
+                           if (sgPatchTrace[q] == victim) { patchHit=1; break; }
+                        #endif
+                        #if GC_LOG_ON
+                        unsigned int asCur = allocStart[i];
+                        unsigned int asNext = (i+1<IMMIX_LINES) ? allocStart[i+1] : 0;
+                        unsigned int *rowBase = (unsigned int *)((char *)mPtr + i*IMMIX_LINE_LEN);
+                        GCPerfLog("Unmarked row %dx %d/%d %s hdr=%08x at=%p inRemembered=%d patchTrace=%d starts=%08x/%08x prevHdr=%08x nextHdr=%08x t=%d",
+                           i, r, rows, inWhere, header, victim, inSet, patchHit, asCur, asNext,
+                           j>0 ? rowBase[j-1] : 0, j<31 ? rowBase[j+1] : 0, sgTimeToNextTableUpdate);
+                        #endif
                         printf("Unmarked row %dx %d/%d %s, t=%d!\n", i, r, rows, inWhere,sgTimeToNextTableUpdate);
                         DebuggerTrap();
                      }
@@ -5353,12 +5414,29 @@ public:
       // no skip test) traces their subtrees; old children are still skipped by
       // the sticky test, so only the young frontier is walked.  For full
       // collects this is redundant but harmless (idempotent marking).
+      // [STEP-EXPLOSION] Dedup gate: copyPointers yields one entry per barrier
+      // stamp (the same container many times in a suspension window), and the
+      // unconditional walk re-traced the whole subtree per duplicate entry -
+      // step totals exploded 1ms -> 2885ms (the 2-second hitch).  Gating on
+      // the REMEMBERED bit makes the first entry clear the bit and trace once;
+      // repeated entries self-skip.  Lives in MarkAll (after mMarker.init())
+      // on purpose - the Collect-init attempt crashed on an uninitialized
+      // marking chunk.
       if (mRememberedSet.size())
          for(int i=0;i<mRememberedSet.size();i++)
          {
             hx::Object *obj = mRememberedSet[i];
-            if (obj)
+            if (!obj)
+               continue;
+            unsigned char &markByte = ((unsigned char *)obj)[HX_ENDIAN_MARK_ID_BYTE];
+            if (markByte & HX_GC_REMEMBERED)
+            {
+               markByte = gByteMarkID;
+               #if GC_LOG_ON
+               sgPatchTrace[sgPatchTracePos++ & 63] = obj;
+               #endif
                hx::MarkObjectAllocUnchecked(obj, &mMarker);
+            }
          }
       #endif
       mT2 = GC_TIMESTAMP(); // class statics
@@ -5519,7 +5597,7 @@ public:
 
       #ifdef HXCPP_GC_VERIFY
       for(int i=0;i<mAllBlocks.size();i++)
-         mAllBlocks[i]->verify("After mark");
+         mAllBlocks[i]->verify("After mark", &mRememberedSet);
       #endif
 
       #ifdef HX_WATCH
@@ -5670,11 +5748,22 @@ public:
          for(int i=0;i<mLocalAllocs.size();i++)
          {
             hx::StackContext *ctx = (hx::StackContext *)mLocalAllocs[i];
-            if( ctx->mOldReferrers->count )
-                hx::sGlobalChunks.addLocked( ctx->mOldReferrers );
-            else
-                hx::sGlobalChunks.free( ctx->mOldReferrers );
-            ctx->mOldReferrers = 0;
+            // [CRASH-21136] mOldReferrers can be NULL here: a thread attaching
+            // or detaching under gThreadStateChangeLock while this collect's
+            // init runs (AddLocal/RemoveLocal vs the re-arm window), or a
+            // chunk-alloc shortfall at re-arm time (6368 has no null check).
+            // gc-crash-21136 died exactly on this dereference (rcx=0 at
+            // Collect+0x2f2, cmp [rcx],0).  Guard it; pushReferrer() is
+            // already null-safe (StackContext.h), so a NULL here only means
+            // this thread's inter-step edges ride the next re-arm.
+            if (ctx->mOldReferrers)
+            {
+               if( ctx->mOldReferrers->count )
+                   hx::sGlobalChunks.addLocked( ctx->mOldReferrers );
+               else
+                   hx::sGlobalChunks.free( ctx->mOldReferrers );
+               ctx->mOldReferrers = 0;
+            }
          }
       }
 
@@ -5690,12 +5779,17 @@ public:
       }
       if (sGcMode==gcmGenerational || gcStepResume)
       {
-         hx::sGlobalChunks.copyPointers(mRememberedSet,!generational);
-         #ifdef SHOW_MEM_EVENTS
-         GCLOG("Patch remembered set marks %d\n", mRememberedSet.size());
-         #endif
-         for(int i=0;i<mRememberedSet.size();i++)
-            ((unsigned char *)mRememberedSet[i])[HX_ENDIAN_MARK_ID_BYTE] = gByteMarkID;
+         // [CRASH-7072-leak] Always retire the chunk chain (andFree=true).
+         // The old "!generational" (minor keeps entries) was fine upstream,
+         // where barrier stamps only happen inside the STW collect; with the
+         // suspension window, minor collects leave entries parked across
+         // sweeps, and every later collect then patches (head=plain current
+         // id) and force-walks containers that are already dead - resurrecting
+         // them once per cycle (measured: 7.6 GB dump, "gets laggy over
+         // time") and poisoning verify with "plain id + unmarked row".
+         // [STEP-EXPLOSION] The dedup + force-walk lives in MarkAll (where
+         // mMarker is initialized); here we only retire the chain.
+         hx::sGlobalChunks.copyPointers(mRememberedSet,true);
       }
       #endif
 
@@ -6908,10 +7002,19 @@ public:
          GCLOG("Uncleaned referrers\n");
       }
 
-      if (sGcMode==gcmGenerational)
-         mOldReferrers = hx::sGlobalChunks.alloc();
-      else
-         mOldReferrers = 0;
+      // [CRASH-21136/21764] Allocate unconditionally.  sGcMode flips between
+      // gcmFull and gcmGenerational at every collect's retune (6275-6285), so
+      // a thread attached while sGcMode==gcmFull used to stay mOldReferrers==0
+      // for its whole life: the consumer loop then dereferenced NULL
+      // (gc-crash-21136, Collect+0x2f2) and pushReferrer() silently dropped
+      // every inter-step edge that thread wrote (StackContext.h's null check),
+      // which surfaced as 265 escapedNursery misses and the
+      // FlxCamera::clearDrawStack use-after-free (gc-crash-21764).  alloc()
+      // never returns null (new MarkChunk on empty freelist); an idle chunk in
+      // full mode is a few dozen bytes and its buffered edges are consumed by
+      // the first generational collect's init, which is exactly the rescue we
+      // want for edges written while the mode was full.
+      mOldReferrers = hx::sGlobalChunks.alloc();
       #endif
 
 

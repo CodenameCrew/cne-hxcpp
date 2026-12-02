@@ -480,14 +480,23 @@ typedef ImmixAllocator Ctx;
   // the whole-collect cost is unchanged.
   #define HX_OBJ_WB_CTX(obj,value,ctx) { \
         unsigned char &mark =  ((unsigned char *)(obj))[ HX_ENDIAN_MARK_ID_BYTE]; \
-        if (mark == ::hx::gByteMarkID && value && (!((unsigned char *)(value))[ HX_ENDIAN_MARK_ID_BYTE  ] || ::hx::gGcCycleActive) ) { \
-            mark|=HX_GC_REMEMBERED; \
+        if ( (mark == ::hx::gByteMarkID || (mark & HX_GC_REMEMBERED)) && value && (!((unsigned char *)(value))[ HX_ENDIAN_MARK_ID_BYTE  ] || ::hx::gGcCycleActive) ) { \
+            if (!(mark & HX_GC_REMEMBERED)) mark|=HX_GC_REMEMBERED; \
             ctx->pushReferrer(obj); \
      } }
+  // [CRASH-22636/23072/10676] The REMEMBERED stamp used to permanently disarm
+  // the barrier for that container (mark becomes id|0x40, which fails the
+  // "mark == gByteMarkID" test), so every store after the first one in a
+  // suspension window silently lost its edge until the next collect's
+  // remembered-set patch (Immix.cpp init) cleared the bit.  The longer the
+  // suspended window (more step slices), the more edges were lost - which is
+  // exactly why cadence-only never crashes but stepping crashes with a
+  // drifting crash point.  Keep firing for already-remembered containers;
+  // pushReferrer is idempotent (the container is simply re-walked).
   #define HX_OBJ_WB_PESSIMISTIC_CTX(obj,ctx) { \
      unsigned char &mark =  ((unsigned char *)(obj))[ HX_ENDIAN_MARK_ID_BYTE]; \
-     if (mark == ::hx::gByteMarkID)  { \
-        mark|=HX_GC_REMEMBERED; \
+     if ( (mark == ::hx::gByteMarkID || (mark & HX_GC_REMEMBERED)) )  { \
+        if (!(mark & HX_GC_REMEMBERED)) mark|=HX_GC_REMEMBERED; \
         ctx->pushReferrer(obj); \
      } }
   // I'm not sure if this will ever trigger...

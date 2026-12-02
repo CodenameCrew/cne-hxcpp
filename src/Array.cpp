@@ -275,6 +275,13 @@ void ArrayBase::Insert(int inPos)
       resize(length+1);
       int s = GetElementSize();
       memmove(mBase + inPos*s + s, mBase+inPos*s, (length-inPos-1)*s );
+      // [R2-P0] Batch shift re-slots references inside the container without
+      // any barrier: an already-scanned container gains/loses slots while the
+      // marker holds a partial view of it (suspension window), so the shifted
+      // elements must force a re-scan - same shape as Blit below.  Safe since
+      // the barrier-keep-firing fix (GC.h): previously the first PESSIMISTIC
+      // stamp disarmed this container's barrier for the rest of the window.
+      HX_OBJ_WB_PESSIMISTIC_GET(this);
    }
 }
 
@@ -304,6 +311,9 @@ void ArrayBase::Splice(ArrayBase *outResult,int inPos,int inLen)
       HX_OBJ_WB_PESSIMISTIC_GET(outResult);
    }
    memmove(mBase+inPos*s, mBase + (inPos+inLen)*s, (length-(inPos+inLen))*s);
+   // [R2-P0] Original-array shift (outResult above is already barriered):
+   // re-slots references with no barrier - force a re-scan like Blit.
+   HX_OBJ_WB_PESSIMISTIC_GET(this);
    resize(length-inLen);
 }
 
@@ -338,6 +348,9 @@ void ArrayBase::RemoveElement(int inPos)
    {
       int s = GetElementSize();
       memmove(mBase + inPos*s, mBase+inPos*s + s, (length-inPos-1)*s );
+      // [R2-P0] v3 crash family: Array::remove shifted elements without a
+      // barrier while the marker's view of this container was partial.
+      HX_OBJ_WB_PESSIMISTIC_GET(this);
       resize(length-1);
    }
 
