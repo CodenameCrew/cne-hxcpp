@@ -8,6 +8,8 @@
 #include <hx/Unordered.h>
 #include <mutex>
 #include <condition_variable>
+#include <thread>
+#include <stdarg.h>
 
 #ifdef __EMSCRIPTEN__
    #include <emscripten/stack.h>
@@ -22,6 +24,225 @@
 
 
 static bool sgIsCollecting = false;
+
+#ifdef HX_WINDOWS
+#include <windows.h>
+#ifdef HXCPP_GC_CRASH_DUMP
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+
+static LONG WINAPI GcCrashDumpFilter(EXCEPTION_POINTERS *inInfo)
+{
+   static bool sDumped = false;
+   if (!sDumped)
+   {
+      sDumped = true;
+      const char *dir = getenv("GC_CRASH_DUMP_DIR");
+      if (dir && *dir)
+      {
+         char path[MAX_PATH];
+         snprintf(path, sizeof(path), "%s\\gc-crash-%u.dmp", dir, (unsigned)GetCurrentProcessId());
+         HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+         if (file != INVALID_HANDLE_VALUE)
+         {
+            MINIDUMP_EXCEPTION_INFORMATION mei;
+            mei.ThreadId = GetCurrentThreadId();
+            mei.ExceptionPointers = inInfo;
+            mei.ClientPointers = FALSE;
+            MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
+               MiniDumpWithFullMemory, &mei, NULL, NULL);
+            CloseHandle(file);
+         }
+      }
+   }
+   return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void GcRegisterCrashDumpFilter()
+{
+   SetUnhandledExceptionFilter(GcCrashDumpFilter);
+}
+static bool sGcCrashDumpRegistered = (GcRegisterCrashDumpFilter(), true);
+#endif
+#endif
+
+#ifdef HXCPP_GC_PERF
+  #define GC_LOG_ON 1
+#else
+  #define GC_LOG_ON 0
+#endif
+#if GC_LOG_ON
+  #define GC_TIMESTAMP() __hxcpp_time_stamp()
+#else
+  #define GC_TIMESTAMP() 0.0
+#endif
+
+#if GC_LOG_ON
+static void GCPerfLog(const char *inFormat, ...)
+{
+   FILE *f = fopen("gc_perf.log","a");
+   if (!f)
+      return;
+   va_list args;
+   va_start(args, inFormat);
+   vfprintf(f, inFormat, args);
+   va_end(args);
+   fputc('\n', f);
+   fclose(f);
+}
+#else
+static inline void GCPerfLog(const char *, ...) { }
+#endif
+
+#ifdef HXCPP_GC_CENSUS
+struct GcCensusSlot
+{
+   void *cls;
+   int   count;
+   int   bytes;
+   int   rowHist[8];
+};
+#define GC_CENSUS_SLOTS 8192
+static GcCensusSlot sgCensus[GC_CENSUS_SLOTS];
+static volatile int sCensusActive = 0;
+static volatile int sCensusOverflow = 0;
+static volatile int sCensusNoClassCount = 0;
+static volatile int sCensusNoClassBytes = 0;
+static volatile int sCensusRawCount = 0;
+static volatile int sCensusRawBytes = 0;
+
+// First-touch attribution: only the first referrer the DFS reaches is counted.
+struct GcCensusPair { void *owner; void *target; int count; };
+#define GC_CENSUS_PAIRS 16384
+static GcCensusPair sgCensusPairs[GC_CENSUS_PAIRS];
+static GcCensusPair sgCensusChain2[GC_CENSUS_PAIRS];
+static volatile int sCensusPairOverflow = 0;
+static volatile int sCensusChain2Overflow = 0;
+
+static void gcCensusPairRecord(GcCensusPair *table, void *ownerCls, void *cls)
+{
+   size_t o = (size_t)ownerCls, t = (size_t)cls;
+   unsigned h = (unsigned)(((o >> 4) ^ (t >> 4) ^ ((o >> 8) ^ (t >> 8)) * 0x9E3779B9u)) & (GC_CENSUS_PAIRS-1);
+   for (int probe=0; probe<24; probe++)
+   {
+      GcCensusPair &p = table[(h+probe) & (GC_CENSUS_PAIRS-1)];
+      if (p.owner == ownerCls && p.target == cls)
+      {
+         _hx_atomic_add(&p.count, 1);
+         return;
+      }
+      if (!p.owner && !p.target)
+      {
+         void *old = _hx_atomic_compare_exchange_ptr((volatile void **)&p.owner, 0, ownerCls);
+         if (old == 0)
+         {
+            p.target = cls;   // only the claimer writes target (never overwrite)
+            _hx_atomic_add(&p.count, 1);
+            return;
+         }
+      }
+   }
+   _hx_atomic_add(&sCensusPairOverflow, 1);
+}
+
+static void gcCensusRecord(void *cls, int approxBytes, void *ownerCls, void *chain2Cls)
+{
+   int bucket = approxBytes <= 0 ? 0 : ((approxBytes / IMMIX_LINE_LEN) - 1);
+   if (bucket < 0) bucket = 0;
+   if (bucket > 7) bucket = 7;
+   gcCensusPairRecord(sgCensusPairs, ownerCls ? ownerCls : (void *)1, cls);
+   // With owner==0, chain2 is stale and may already be freed.
+   if (ownerCls)
+      gcCensusPairRecord(sgCensusChain2, chain2Cls ? chain2Cls : (void *)1, cls);
+   if (!cls)
+   {
+      _hx_atomic_add(&sCensusNoClassCount, 1);
+      _hx_atomic_add(&sCensusNoClassBytes, approxBytes);
+      return;
+   }
+   unsigned h = (unsigned)(((size_t)cls) >> 4) & (GC_CENSUS_SLOTS-1);
+   for (int probe=0; probe<16; probe++)
+   {
+      GcCensusSlot &slot = sgCensus[(h+probe) & (GC_CENSUS_SLOTS-1)];
+      if (slot.cls == cls)
+      {
+         _hx_atomic_add(&slot.count, 1);
+         _hx_atomic_add(&slot.bytes, approxBytes);
+         _hx_atomic_add(&slot.rowHist[bucket], 1);
+         return;
+      }
+      if (!slot.cls)
+      {
+         void *old = _hx_atomic_compare_exchange_ptr((volatile void **)&slot.cls, 0, cls);
+         if (old == 0 || old == cls)
+         {
+            _hx_atomic_add(&slot.count, 1);
+            _hx_atomic_add(&slot.bytes, approxBytes);
+            _hx_atomic_add(&slot.rowHist[bucket], 1);
+            return;
+         }
+      }
+   }
+   _hx_atomic_add(&sCensusOverflow, 1);
+}
+#endif // HXCPP_GC_CENSUS
+
+// Freeing inside the pause measured several ms; both go to a worker.
+struct GCDeferredFree { void *ptr; bool isBlock; };
+static std::mutex                  sgFreeLock;
+static std::condition_variable     sgFreeCv;
+static std::vector<GCDeferredFree> sgFreeQueue;
+static std::thread                *sgFreeThread = 0;
+static bool                        sgFreeQuit = false;
+
+static void GCDeferredFreeThreadProc()
+{
+   while(true)
+   {
+      std::vector<GCDeferredFree> batch;
+      {
+         std::unique_lock<std::mutex> l(sgFreeLock);
+         sgFreeCv.wait(l, [](){ return !sgFreeQueue.empty() || sgFreeQuit; });
+         if (sgFreeQueue.empty() && sgFreeQuit)
+            return;
+         batch.swap(sgFreeQueue);
+      }
+      for(size_t i=0;i<batch.size();i++)
+      {
+         if (batch[i].isBlock)
+            HxFreeGCBlock(batch[i].ptr);
+         else
+            HxFree(batch[i].ptr);
+      }
+   }
+}
+
+static void QueueGCFree(void *inPtr, bool inIsBlock)
+{
+   {
+      std::lock_guard<std::mutex> l(sgFreeLock);
+      GCDeferredFree item;
+      item.ptr = inPtr;
+      item.isBlock = inIsBlock;
+      sgFreeQueue.push_back(item);
+   }
+   if (!sgFreeThread)
+   {
+      sgFreeThread = new std::thread(GCDeferredFreeThreadProc);
+      sgFreeThread->detach();
+   }
+   sgFreeCv.notify_one();
+}
+
+static void QueueLargeFree(unsigned int *inBlob)
+{
+   QueueGCFree(inBlob, false);
+}
+
+static void QueueBlockGroupFree(void *inGroup)
+{
+   QueueGCFree(inGroup, true);
+}
 
 namespace hx
 {
@@ -110,6 +331,25 @@ int gInAlloc = false;
 // This is recalculated from the other parameters
 static size_t sWorkingMemorySize = 256*1024;
 
+// Past 80% of the target, lime's frame loop collects instead of an allocation.
+static volatile int sGcSoftPending = 0;
+static size_t sSoftTriggerRows = 0;
+
+static inline void UpdateSoftTriggerRows()
+{
+   sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*4/5;
+}
+
+// Time floor; 0 disables, HXCPP_GC_MINOR_INTERVAL_MS overrides.
+#ifdef HXCPP_GC_MINOR_INTERVAL_MS
+static double sMinorIntervalSeconds = (double)(HXCPP_GC_MINOR_INTERVAL_MS)/1000.0;
+#else
+static double sMinorIntervalSeconds = 3.0;
+#endif
+static double sMinorIntervalLastCollect = 0.0;
+static bool   sMinorIntervalParsed = false;
+static const size_t sMinorIntervalMinUsed = 64<<20;
+
 #ifdef HXCPP_GC_MOVING
 // Just not sure what this shold be
 static size_t sgMaximumFreeSpace = 1024*1024*1024;
@@ -140,8 +380,8 @@ static size_t sgMaximumFreeSpace = 1024 * 1024 * 1024;
 // HXCPP_GC_DYNAMIC_SIZE
 
 //#define HXCPP_GC_SUMMARY
-//#define PROFILE_COLLECT
-//#define PROFILE_THREAD_USAGE
+
+// Diagnostics only; measured roughly 2x collect cost.
 //#define HXCPP_GC_VERIFY
 //#define HX_GC_VERIFY_ALLOC_START
 //#define SHOW_MEM_EVENTS
@@ -196,15 +436,39 @@ static bool sGcVerifyGenerational = false;
 
 #if HX_HAS_ATOMIC && (HXCPP_GC_DEBUG_LEVEL==0) && !defined(HXCPP_GC_VERIFY) && !defined(__EMSCRIPTEN__)
   #if defined(HX_MACOS) || defined(HX_WINDOWS) || defined(HX_LINUX)
-  enum { MAX_GC_THREADS = 4 };
+  enum { MAX_GC_THREADS = 16 };
   #else
-  enum { MAX_GC_THREADS = 2 };
+  enum { MAX_GC_THREADS = 8 };
   #endif
-  
+
   // You can uncomment this for better call stacks if it crashes while collecting
   #define HX_MULTI_THREAD_MARKING
 #else
   enum { MAX_GC_THREADS = 1 };
+#endif
+
+// Measured: SMT siblings help; marking is latency-bound.
+static int gcThreadCount()
+{
+   static int cached = -1;
+   if (cached < 0)
+   {
+      unsigned int hw = std::thread::hardware_concurrency();
+      if (hw == 0)
+         hw = 4;
+      int t = (int)hw;
+      if (t > 8)
+         t = 8 + (t - 8) * 5 / 8;
+      if (t < 1) t = 1;
+      if (t > (int)MAX_GC_THREADS) t = MAX_GC_THREADS;
+      cached = t;
+   }
+   return cached;
+}
+
+#if GC_LOG_ON
+static volatile int sgArrayMarkCount = 0;
+static volatile int sgMarkCalls = 0;
 #endif
 
 #ifdef PROFILE_THREAD_USAGE
@@ -444,6 +708,27 @@ extern void scriptMarkStack(hx::MarkContext *);
 #define ZERO_MEM(ptr, n) ZeroMemory(ptr,n)
 #else
 #define ZERO_MEM(ptr, n) memset(ptr,0,n)
+#endif
+
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+   #include <intrin.h>
+   #define HX_GC_PREFETCH_READ(p)  _mm_prefetch((const char *)(p), _MM_HINT_T0)
+   #define HX_GC_CPU_PAUSE()       _mm_pause()
+#elif (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+   #define HX_GC_PREFETCH_READ(p)  __builtin_prefetch((const void *)(p), 0, 1)
+   #define HX_GC_CPU_PAUSE()       __builtin_ia32_pause()
+#else
+   #define HX_GC_PREFETCH_READ(p)  ((void)0)
+   #define HX_GC_CPU_PAUSE()       ((void)0)
+#endif
+
+#if defined(_MSC_VER)
+   inline unsigned int hx_gc_ctz(unsigned int inValue)
+   {
+      unsigned long bit; _BitScanForward(&bit, inValue); return (unsigned int)bit;
+   }
+#elif defined(__GNUC__) || defined(__clang__)
+   inline unsigned int hx_gc_ctz(unsigned int inValue) { return (unsigned int)__builtin_ctz(inValue); }
 #endif
 
 
@@ -910,46 +1195,20 @@ struct BlockDataInfo
       unsigned char *rowMarked = mPtr->mRowMarked;
       unsigned int *rowTotals = ((unsigned int *)rowMarked) + 1;
 
-      // TODO - sse/neon
+      // Measured: the add-latency chain dominated; lane sums stay < 256.
+      unsigned int acc[4] = { 0, 0, 0, 0 };
       #ifdef HXCPP_GC_BIG_BLOCKS
-      unsigned int total = 0;
+      const int nRowTotals = 63 + 64;
       #else
-      unsigned int total = rowMarked[2] + rowMarked[3];
+      const int nRowTotals = 63;
       #endif
+      for(int i=0;i<nRowTotals;i++)
+         acc[i & 3] += rowTotals[i];
 
-      total +=
-       rowTotals[0]  + rowTotals[1]  + rowTotals[2]  + rowTotals[3]  + rowTotals[4] +
-       rowTotals[5]  + rowTotals[6]  + rowTotals[7]  + rowTotals[8]  + rowTotals[9] +
-       rowTotals[10] + rowTotals[11] + rowTotals[12] + rowTotals[13] + rowTotals[14] +
-       rowTotals[15] + rowTotals[16] + rowTotals[17] + rowTotals[18] + rowTotals[19] +
-       rowTotals[20] + rowTotals[21] + rowTotals[22] + rowTotals[23] + rowTotals[24] +
-       rowTotals[25] + rowTotals[26] + rowTotals[27] + rowTotals[28] + rowTotals[29] +
-       rowTotals[30] + rowTotals[31] + rowTotals[32] + rowTotals[33] + rowTotals[34] +
-       rowTotals[35] + rowTotals[36] + rowTotals[37] + rowTotals[38] + rowTotals[39] +
-       rowTotals[40] + rowTotals[41] + rowTotals[42] + rowTotals[43] + rowTotals[44] +
-       rowTotals[45] + rowTotals[46] + rowTotals[47] + rowTotals[48] + rowTotals[49] +
-       rowTotals[50] + rowTotals[51] + rowTotals[52] + rowTotals[53] + rowTotals[54] +
-       rowTotals[55] + rowTotals[56] + rowTotals[57] + rowTotals[58] + rowTotals[59] +
-       rowTotals[60] + rowTotals[61] + rowTotals[62];
+      unsigned int total = acc[0] + acc[1] + acc[2] + acc[3];
 
-
-      #ifdef HXCPP_GC_BIG_BLOCKS
-      rowTotals += 63;
-      total +=
-       rowTotals[0]  + rowTotals[1]  + rowTotals[2]  + rowTotals[3]  + rowTotals[4] +
-       rowTotals[5]  + rowTotals[6]  + rowTotals[7]  + rowTotals[8]  + rowTotals[9] +
-       rowTotals[10] + rowTotals[11] + rowTotals[12] + rowTotals[13] + rowTotals[14] +
-       rowTotals[15] + rowTotals[16] + rowTotals[17] + rowTotals[18] + rowTotals[19] +
-       rowTotals[20] + rowTotals[21] + rowTotals[22] + rowTotals[23] + rowTotals[24] +
-       rowTotals[25] + rowTotals[26] + rowTotals[27] + rowTotals[28] + rowTotals[29] +
-       rowTotals[30] + rowTotals[31] + rowTotals[32] + rowTotals[33] + rowTotals[34] +
-       rowTotals[35] + rowTotals[36] + rowTotals[37] + rowTotals[38] + rowTotals[39] +
-       rowTotals[40] + rowTotals[41] + rowTotals[42] + rowTotals[43] + rowTotals[44] +
-       rowTotals[45] + rowTotals[46] + rowTotals[47] + rowTotals[48] + rowTotals[49] +
-       rowTotals[50] + rowTotals[51] + rowTotals[52] + rowTotals[53] + rowTotals[54] +
-       rowTotals[55] + rowTotals[56] + rowTotals[57] + rowTotals[58] + rowTotals[59] +
-       rowTotals[60] + rowTotals[61] + rowTotals[62] + rowTotals[63];
-
+      #ifndef HXCPP_GC_BIG_BLOCKS
+      total += rowMarked[2] + rowMarked[3];
       #endif
 
       mUsedRows = (total & 0xff) + ((total>>8) & 0xff) + ((total>>16)&0xff) + ((total>>24)&0xff);
@@ -1055,6 +1314,20 @@ struct BlockDataInfo
                         } \
                      }
 
+                     #if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
+                     unsigned int remaining = starts;
+                     while(remaining)
+                     {
+                        unsigned int i = hx_gc_ctz(remaining);
+                        unsigned int mask = 1u<<i;
+                        remaining &= ~mask;
+                        unsigned int header = headerPtr[i];
+                        if ( (header & IMMIX_ALLOC_MARK_ID) != hx::gMarkID )
+                           starts ^= mask;
+                        else
+                           usedBytes += sizeof(int) + ((header & IMMIX_ALLOC_SIZE_MASK) >> IMMIX_ALLOC_SIZE_SHIFT);
+                     }
+                     #else
                      if (starts & 0x000000ff)
                         for(int i=0;i<8;i++)
                            CHECK_FLAG(i,0x000000ff);
@@ -1070,6 +1343,7 @@ struct BlockDataInfo
                      if (starts & 0xff000000)
                         for(int i=24;i<32;i++)
                            CHECK_FLAG(i,0xff000000);
+                     #endif
                   }
                }
                r++;
@@ -1541,6 +1815,7 @@ struct GlobalChunks
       _hx_atomic_add(&sThreadChunkPushCount, 1);
       #endif
 
+      // Unconditional lock measured ~10% of drain.
       if (MAX_GC_THREADS>1 && sLazyThreads)
       {
          std::lock_guard<std::mutex> l(sThreadPoolLock);
@@ -1708,6 +1983,7 @@ struct GlobalChunks
          {
             for(int spinCount = 0; spinCount<10000; spinCount++)
             {
+               HX_GC_CPU_PAUSE(); // hint only: nop on CPUs without PAUSE
                if ( sgThreadPoolAbort || sAllThreads == (1<<inThreadId) )
                   break;
                if (processList)
@@ -1718,6 +1994,14 @@ struct GlobalChunks
                }
             }
             std::lock_guard<std::mutex> l(sThreadPoolLock);
+            // Orphaned split jobs leave objects unmarked and dangling in the
+            // owning array.
+            if (processList && !sgThreadPoolAbort)
+            {
+               result = popJobLocked(0);
+               if (result)
+                  return result;
+            }
             completeThreadLocked(inThreadId);
          }
          return result;
@@ -1801,6 +2085,9 @@ public:
 
     bool isGenerational;
 
+    hx::Object *mCensusOwner;
+    hx::Object *mCensusChain2;
+
     MarkContext(int inThreadId = -1)
     {
        #ifdef HXCPP_DEBUG
@@ -1811,6 +2098,8 @@ public:
        marking = sGlobalChunks.alloc();
 
        isGenerational = false;
+       mCensusOwner = 0;
+       mCensusChain2 = 0;
     }
     ~MarkContext()
     {
@@ -1914,13 +2203,19 @@ public:
              if (sgThreadPoolAbort)
              {
                 releaseJobs();
+                // Without this, StopThreadJobs waits forever.
+                if (mThreadId>=0 && sAllThreads)
+                {
+                   std::lock_guard<std::mutex> l(sThreadPoolLock);
+                   sGlobalChunks.completeThreadLocked(mThreadId);
+                }
                 return;
              }
              #endif
 
              marking = sGlobalChunks.popJobOrFinish(marking,mThreadId);
              if (!marking)
-                break;
+                return;
 
              if (marking->count==MarkChunk::OBJ_ARRAY_JOB)
              {
@@ -1937,6 +2232,9 @@ public:
              hx::Object *obj = marking->pop();
              if (obj)
              {
+                #ifdef HXCPP_GC_PERF
+                _hx_atomic_add(&sgMarkCalls, 1);
+                #endif
                 obj->__Mark(this);
                 #ifdef HX_MULTI_THREAD_MARKING
                 // Load balance
@@ -2063,10 +2361,10 @@ void MarkAllocUnchecked(void *inPtr,hx::MarkContext *__inCtx)
                                           (size<<IMMIX_ALLOC_SIZE_SHIFT) |
                                           gMarkID;
 
+         unsigned int startFlag = gImmixStartFlag[start&127];
          unsigned int *pos = info->allocStart + startRow;
-         unsigned int val = *pos;
-         while(_hx_atomic_compare_exchange((volatile int *)pos, val,val|gImmixStartFlag[start&127]) != val)
-            val = *pos;
+         if (!(*pos & startFlag))
+            _hx_atomic_or((volatile int *)pos, startFlag);
 
          #ifdef HXCPP_GC_GENERATIONAL
          info->mHasSurvivor = true;
@@ -2148,10 +2446,10 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
                                        (size<<IMMIX_ALLOC_SIZE_SHIFT) |
                                        gMarkID;
 
+      unsigned int startFlag = gImmixStartFlag[start&127];
       unsigned int *pos = info->allocStart + startRow;
-      unsigned int val = *pos;
-      while(_hx_atomic_compare_exchange( (volatile int *)pos, val, val|gImmixStartFlag[start&127]) != val)
-         val = *pos;
+      if (!(*pos & startFlag))
+         _hx_atomic_or((volatile int *)pos, startFlag);
       #ifdef HXCPP_GC_GENERATIONAL
       info->mHasSurvivor = true;
       #endif
@@ -2191,6 +2489,19 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
          sObjectMarks++;
          #endif
 
+         #ifdef HXCPP_GC_CENSUS
+         if (sCensusActive)
+         {
+            void *ownerCls = 0;
+            if (__inCtx->mCensusOwner)
+               ownerCls = __inCtx->mCensusOwner->__GetClass().GetPtr();
+            void *chain2Cls = 0;
+            if (__inCtx->mCensusChain2)
+               chain2Cls = __inCtx->mCensusChain2->__GetClass().GetPtr();
+            gcCensusRecord(inPtr->__GetClass().GetPtr(), (int)rows * IMMIX_LINE_LEN, ownerCls, chain2Cls);
+         }
+         #endif
+
          #ifdef HXCPP_DEBUG
             if (gCollectTrace && gCollectTrace==inPtr->__GetClass().GetPtr())
             {
@@ -2201,10 +2512,18 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
 
             // Recursive mark so stack stays intact..
             #if (HXCPP_GC_DEBUG_LEVEL>0)
-            inPtr->__Mark(__inCtx);
+            { hx::Object *prevOwner = mCensusOwner;
+              hx::Object *prevChain2 = mCensusChain2;
+              mCensusOwner = inPtr; mCensusChain2 = prevOwner;
+              inPtr->__Mark(__inCtx);
+              mCensusOwner = prevOwner; mCensusChain2 = prevChain2; }
             #else
             if (gCollectTrace)
-               inPtr->__Mark(__inCtx);
+               { hx::Object *prevOwner = mCensusOwner;
+                 hx::Object *prevChain2 = mCensusChain2;
+                 mCensusOwner = inPtr; mCensusChain2 = prevOwner;
+                 inPtr->__Mark(__inCtx);
+                 mCensusOwner = prevOwner; mCensusChain2 = prevChain2; }
             else
                __inCtx->pushObj(inPtr);
             #endif
@@ -2226,6 +2545,13 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
          #ifdef PROFILE_COLLECT
          sAllocMarks++;
          #endif
+         #ifdef HXCPP_GC_CENSUS
+         if (sCensusActive)
+         {
+            _hx_atomic_add(&sCensusRawCount, 1);
+            _hx_atomic_add(&sCensusRawBytes, (int)rows * IMMIX_LINE_LEN);
+         }
+         #endif
       }
 
    // MARK_ROWS_UNCHECKED_END
@@ -2236,6 +2562,10 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
 void MarkObjectArray(hx::Object **inPtr, int inLength, hx::MarkContext *__inCtx)
 {
    hx::Object *tmp;
+
+   #ifdef HXCPP_GC_PERF
+   _hx_atomic_add(&sgArrayMarkCount, inLength);
+   #endif
 
    int extra = inLength & 0x0f;
    for(int i=0;i<extra;i++)
@@ -3579,6 +3909,9 @@ public:
 
    BlockDataInfo *GetFreeBlock(int inRequiredBytes, hx::ImmixAllocator *inAlloc)
    {
+      if (!sGcSoftPending && sSoftTriggerRows && mCurrentRowsInUse > sSoftTriggerRows)
+         sGcSoftPending = 1;
+
       while(true)
       {
          BlockDataInfo *result = GetNextFree(inRequiredBytes);
@@ -4089,7 +4422,9 @@ public:
       int groups=0;
       for(int i=0; i<mAllBlocks.size(); i++ )
       {
-         if (!mAllBlocks[i]->isEmpty())
+         // Owned blocks carry stale row counters; releasing their group frees
+         // live data.
+         if (!mAllBlocks[i]->isEmpty() || mAllBlocks[i]->mOwned)
              gAllocGroups[mAllBlocks[i]->mGroupId].isEmpty=false;
       }
 
@@ -4114,7 +4449,8 @@ public:
             releasedGids.push_back(i);
             #endif
 
-            HxFreeGCBlock(g.alloc);
+            // VirtualFree here measured tens of ms inside the pause.
+            QueueBlockGroupFree(g.alloc);
             g.alloc = 0;
 
             groups++;
@@ -4126,29 +4462,47 @@ public:
          }
       }
 
-      // Release blocks
-      for(int i=0; i<mAllBlocks.size();  )
+      if (!groups)
+         return 0;
+
+      // Filter mFreeBlocks before the compaction frees the BlockDataInfo, or
+      // GetNextFree dereferences freed metadata.
+      int fWrite = 0;
+      for(int i=0;i<mFreeBlocks.size();i++)
       {
-         if (!gAllocGroups[mAllBlocks[i]->mGroupId].alloc)
+         BlockDataInfo *info = mFreeBlocks[i];
+         if (gAllocGroups[info->mGroupId].alloc)
+            mFreeBlocks[fWrite++] = info;
+      }
+      mFreeBlocks.setSize(fWrite);
+      for(int i=0;i<BLOCK_OFSIZE_COUNT;i++)
+         mNextFreeBlockOfSize[i] = fWrite;
+
+      // erase() per removal made big releases O(n^2).
+      int write = 0;
+      for(int i=0; i<mAllBlocks.size(); i++)
+      {
+         BlockDataInfo *info = mAllBlocks[i];
+         if (!gAllocGroups[info->mGroupId].alloc)
          {
             outStats.emptyBlocks--;
             released++;
-            mAllBlocks[i]->destroy();
-            mAllBlocks.erase(i);
+            info->destroy();
          }
          else
          {
             #ifdef HXCPP_GC_VERIFY
             for(int g=0;g<releasedGids.size();g++)
-               if (mAllBlocks[i]->mGroupId == releasedGids[g])
+               if (info->mGroupId == releasedGids[g])
                {
-                  printf("Group %d should be released.\n", mAllBlocks[i]->mGroupId);
+                  printf("Group %d should be released.\n", info->mGroupId);
                   DebuggerTrap();
                }
             #endif
-            i++;
+            mAllBlocks[write++] = info;
          }
       }
+      mAllBlocks.setSize(write);
 
       #ifdef HXCPP_GC_VERIFY
       for(int i=0;i<mAllBlocks.size();i++)
@@ -4391,8 +4745,11 @@ public:
          {
             spinCount++;
             if (spinCount<10000)
+            {
+               HX_GC_CPU_PAUSE(); // hint only: nop on CPUs without PAUSE
                // Spin
                continue;
+            }
             // Full for now, so sleep...
             return true;
          }
@@ -4593,7 +4950,7 @@ public:
       if (!sThreadPoolInit)
       {
          sThreadPoolInit = true;
-         for(int i=0;i<MAX_GC_THREADS;i++)
+         for(int i=0;i<gcThreadCount();i++)
             CreateWorker(i);
       }
 
@@ -4601,7 +4958,7 @@ public:
 
       sgThreadPoolJob = inJob;
 
-      sgThreadCount = inThreadLimit<0 ? MAX_GC_THREADS : std::min((int)MAX_GC_THREADS, inThreadLimit) ;
+      sgThreadCount = inThreadLimit<0 ? gcThreadCount() : std::min((int)MAX_GC_THREADS, inThreadLimit) ;
 
       int start = std::min(inWorkers, sgThreadCount );
 
@@ -4658,6 +5015,9 @@ public:
    double tMarked;
    void MarkAll(bool inGenerational)
    {
+      double mT0 = GC_TIMESTAMP();
+      double mT1 = mT0, mT2 = mT0, mT3 = mT0, mT4 = mT0, mT5 = mT0, mT6 = mT0, mT7 = mT0;
+
       if (!inGenerational)
       {
          hx::gPrevByteMarkID = hx::gByteMarkID;
@@ -4699,6 +5059,7 @@ public:
       }
 
       MEM_STAMP(tMarkInit);
+      mT1 = GC_TIMESTAMP(); // init: mark-id switch + ClearRowMarks
 
       #ifdef PROFILE_THREAD_USAGE
       for(int i=-1;i<MAX_GC_THREADS;i++)
@@ -4711,14 +5072,46 @@ public:
 
       hx::MarkClassStatics(&mMarker);
 
+      #ifdef HXCPP_GC_GENERATIONAL
+      // Young objects reachable only through remembered containers were missed
+      // without this walk; REMEMBERED doubles as the dedup gate.
+      if (mRememberedSet.size())
+         for(int i=0;i<mRememberedSet.size();i++)
+         {
+            hx::Object *obj = mRememberedSet[i];
+            if (!obj)
+               continue;
+            unsigned char &markByte = ((unsigned char *)obj)[HX_ENDIAN_MARK_ID_BYTE];
+            if (markByte & HX_GC_REMEMBERED)
+            {
+               markByte = gByteMarkID;
+               hx::MarkObjectAllocUnchecked(obj, &mMarker);
+            }
+         }
+      #endif
+      mT2 = GC_TIMESTAMP(); // class statics
+
       {
       hx::AutoMarkPush info(&mMarker,"Roots","root");
 
-      for(hx::RootSet::iterator i = hx::sgRootSet.begin(); i!=hx::sgRootSet.end(); ++i)
+      // This loop is the largest single cost of a collection.
       {
-         hx::Object *&obj = **i;
-         if (obj)
-            hx::MarkObjectAlloc(obj , &mMarker );
+         hx::RootSet::iterator ahead = hx::sgRootSet.begin();
+         for(int pf=0; pf<4 && ahead!=hx::sgRootSet.end(); pf++) ++ahead;
+
+         for(hx::RootSet::iterator i = hx::sgRootSet.begin(); i!=hx::sgRootSet.end(); ++i)
+         {
+            if (ahead!=hx::sgRootSet.end())
+            {
+               if (hx::Object *next = **ahead)
+                  HX_GC_PREFETCH_READ((const char *)next - sizeof(int)); // header + mark byte
+               ++ahead;
+            }
+
+            hx::Object *&obj = **i;
+            if (obj)
+               hx::MarkObjectAlloc(obj , &mMarker );
+         }
       }
 
       if (hx::sgOffsetRootSet)
@@ -4732,6 +5125,7 @@ public:
                hx::MarkObjectAlloc(obj , &mMarker );
          }
       } // automark
+      mT3 = GC_TIMESTAMP(); // roots (sgRootSet + offset roots, includes prefetch)
 
       #ifdef PROFILE_COLLECT
       hx::rootObjects = sObjectMarks;
@@ -4745,6 +5139,7 @@ public:
       for(int i=0;i<hx::sZombieList.size();i++)
          hx::MarkObjectAlloc(hx::sZombieList[i] , &mMarker );
       } // automark
+      mT4 = GC_TIMESTAMP(); // zombies
 
       MEM_STAMP(tMarkLocal);
       hx::localCount = 0;
@@ -4761,19 +5156,21 @@ public:
       #endif
 
       MEM_STAMP(tMarkLocalEnd);
+      mT5 = GC_TIMESTAMP(); // local stacks
 
       #ifdef HX_MULTI_THREAD_MARKING
-         mMarker.releaseJobs();
+      mMarker.releaseJobs();
 
-         // Unleash the workers...
-         StartThreadJobs(tpjMark, MAX_GC_THREADS, true);
+      // Unleash the workers...
+      StartThreadJobs(tpjMark, MAX_GC_THREADS, true);
       #else
-         mMarker.processMarkStack();
+      mMarker.processMarkStack();
       #endif
 
 
 
       MEM_STAMP(tMarked);
+      mT6 = GC_TIMESTAMP(); // parallel/serial mark stack drain
 
       hx::FindZombies(mMarker);
 
@@ -4804,6 +5201,22 @@ public:
       while(markedWeakValue);
 
       hx::RunFinalizers();
+
+      mT7 = GC_TIMESTAMP(); // FindZombies + weak hashes + finalizers
+      {
+         #if GC_LOG_ON
+         int rootsN = (int)hx::sgRootSet.size() + (hx::sgOffsetRootSet ? (int)hx::sgOffsetRootSet->size() : 0);
+         int arrayN = (int)sgArrayMarkCount;
+         int markCalls = (int)sgMarkCalls;
+         sgArrayMarkCount = 0;
+         sgMarkCalls = 0;
+         GCPerfLog("t=%.2f marksplit init=%.3f statics=%.3f roots=%.3f zombies=%.3f locals=%.3f drain=%.3f weakfin=%.3f total=%.3f rootsN=%d stacks=%d arrayN=%d markCalls=%d",
+            mT0,
+            (mT1-mT0)*1000, (mT2-mT1)*1000, (mT3-mT2)*1000, (mT4-mT3)*1000,
+            (mT5-mT4)*1000, (mT6-mT5)*1000, (mT7-mT6)*1000, (mT7-mT0)*1000,
+            rootsN, (int)mLocalAllocs.size(), arrayN, markCalls);
+         #endif
+      }
 
       #ifdef HXCPP_GC_VERIFY
       for(int i=0;i<mAllBlocks.size();i++)
@@ -4872,6 +5285,9 @@ public:
       #endif
 
       STAMP(t0)
+      #if GC_LOG_ON
+      double tPerf0 = GC_TIMESTAMP();
+      #endif
 
       // We are the collector - all must wait for us
       LocalAllocator *this_local = 0;
@@ -4932,24 +5348,24 @@ public:
          for(int i=0;i<mLocalAllocs.size();i++)
          {
             hx::StackContext *ctx = (hx::StackContext *)mLocalAllocs[i];
-            if( ctx->mOldReferrers->count )
-                hx::sGlobalChunks.addLocked( ctx->mOldReferrers );
-            else
-                hx::sGlobalChunks.free( ctx->mOldReferrers );
-            ctx->mOldReferrers = 0;
+            // Can be NULL; pushReferrer() is null-safe.
+            if (ctx->mOldReferrers)
+            {
+               if( ctx->mOldReferrers->count )
+                   hx::sGlobalChunks.addLocked( ctx->mOldReferrers );
+               else
+                   hx::sGlobalChunks.free( ctx->mOldReferrers );
+               ctx->mOldReferrers = 0;
+            }
          }
       }
 
-      hx::QuickVec<hx::Object *> rememberedSet;
+      mRememberedSet.clear();
       generational = !inMajor && !inForceCompact && sGcMode == gcmGenerational;
       if (sGcMode==gcmGenerational)
       {
-         hx::sGlobalChunks.copyPointers(rememberedSet,!generational);
-         #ifdef SHOW_MEM_EVENTS
-         GCLOG("Patch remembered set marks %d\n", rememberedSet.size());
-         #endif
-         for(int i=0;i<rememberedSet.size();i++)
-            ((unsigned char *)rememberedSet[i])[HX_ENDIAN_MARK_ID_BYTE] = gByteMarkID;
+         // Entries parked across sweeps keep dead containers alive.
+         hx::sGlobalChunks.copyPointers(mRememberedSet,true);
       }
       #endif
 
@@ -4972,7 +5388,11 @@ public:
       }
       #endif
 
+
       STAMP(t2)
+      #if GC_LOG_ON
+      double tPerfMark = GC_TIMESTAMP();
+      #endif
 
 
       // Sweep blocks
@@ -5030,11 +5450,10 @@ public:
          reclaimBlocks(full,stats);
       }
 
-
       #ifdef HXCPP_GC_GENERATIONAL
       if (compactSurviors)
       {
-         MoveSurvivors(&rememberedSet);
+         MoveSurvivors(&mRememberedSet);
       }
       #endif
 
@@ -5090,6 +5509,9 @@ public:
       size_t bytesInUse = mRowsInUse<<IMMIX_LINE_BITS;
 
       STAMP(t3)
+      #if GC_LOG_ON
+      double tPerfReclaim = GC_TIMESTAMP();
+      #endif
 
 
       #ifdef HXCPP_TELEMETRY
@@ -5103,7 +5525,7 @@ public:
       //  clear old frames recycle objects
       int l2 = largeObjectRecycle.size();
       for(int i=0;i<largeObjectRecycle.size();i++)
-         HxFree(largeObjectRecycle[i]);
+         QueueLargeFree(largeObjectRecycle[i]);
       largeObjectRecycle.setSize(0);
 
       size_t recycleRemaining = 0;
@@ -5112,11 +5534,12 @@ public:
          recycleRemaining = mLargeAllocForceRefresh;
       #endif
 
-      int idx = 0;
+      // qerase() per removal made this O(n^2) with thousands of large objects.
+      int live = 0;
       int l0 = mLargeList.size();
-      while(idx<mLargeList.size())
+      for(int i=0;i<l0;i++)
       {
-         unsigned int *blob = mLargeList[idx];
+         unsigned int *blob = mLargeList[i];
          if ( (blob[1] & IMMIX_ALLOC_MARK_ID) != hx::gMarkID )
          {
             unsigned int size = *blob;
@@ -5128,19 +5551,21 @@ public:
             }
             else
             {
-               HxFree(blob);
+               QueueLargeFree(blob);
             }
-
-            mLargeList.qerase(idx);
          }
          else
-            idx++;
+            mLargeList[live++] = blob;
       }
+      mLargeList.setSize(live);
 
       int l1 = mLargeList.size();
 
 
       STAMP(t4)
+      #if GC_LOG_ON
+      double tPerfLarge = GC_TIMESTAMP();
+      #endif
 
       bool defragged = false;
 
@@ -5158,6 +5583,7 @@ public:
             size_t targetFree = std::max((size_t)hx::sgMinimumFreeSpace, mem/100 * (size_t)hx::sgTargetFreeSpacePercentage );
             targetFree = std::min(targetFree, (size_t)sgMaximumFreeSpace );
             sWorkingMemorySize = std::max( mem + targetFree, (size_t)hx::sgMinimumWorkingMemory);
+            UpdateSoftTriggerRows();
 
             size_t allMem = GetWorkingMemory();
             // 8 Meg too much?
@@ -5221,6 +5647,14 @@ public:
                      #endif
 
                      int releasedBlocks = releaseEmptyGroups(stats, releaseSize);
+                     if (releasedBlocks)
+                     {
+                        #if GC_LOG_ON
+                        GCPerfLog("release blocks=%d (%dMB) cap=%dMB used=%dMB",
+                           releasedBlocks, (int)(releasedBlocks>>(20-IMMIX_BLOCK_BITS)),
+                           (int)(GetWorkingMemory()>>20), (int)(MemUsage()>>20));
+                        #endif
+                     }
                      #ifdef SHOW_FRAGMENTATION
                      int releasedGroups = releasedBlocks >> IMMIX_BLOCK_GROUP_BITS;
                      GCLOG(" Released %s, %d groups\n", formatBytes((size_t)releasedBlocks<<IMMIX_BLOCK_BITS).c_str(), releasedGroups );
@@ -5250,6 +5684,9 @@ public:
 
 
       STAMP(t5)
+      #if GC_LOG_ON
+      double tPerfStats = GC_TIMESTAMP();
+      #endif
 
       size_t mem = mRowsInUse<<IMMIX_LINE_BITS;
       size_t baseMem = full ? bytesInUse : mem;
@@ -5261,7 +5698,20 @@ public:
       targetFree = std::min(targetFree, (size_t)sgMaximumFreeSpace );
       // Only adjust if non-generational
       if (!generational)
+      {
          sWorkingMemorySize = std::max( mem + targetFree, (size_t)hx::sgMinimumWorkingMemory);
+         UpdateSoftTriggerRows();
+      }
+      else
+      {
+         // Measured: near the trigger, minors free nothing and every
+         // allocation frame triggers one.
+         if (mRowsInUse + sSoftTriggerRows/8 >= sSoftTriggerRows)
+         {
+            sWorkingMemorySize = sWorkingMemorySize * 5 / 4;
+            UpdateSoftTriggerRows();
+         }
+      }
 
       #if defined(SHOW_FRAGMENTATION) || defined(SHOW_MEM_EVENTS)
       GCLOG("Target memory %s, using %s\n",  formatBytes(sWorkingMemorySize).c_str(), formatBytes(mem).c_str() );
@@ -5320,8 +5770,22 @@ public:
       // Delaying it until just before the block is used to improve the cache locality
       backgroundProcessFreeList(true);
 
+      #if GC_LOG_ON
+      {
+         double tPerfEnd = GC_TIMESTAMP();
+         GCPerfLog("t=%.2f collect gen=%d total=%.3f mark=%.3f reclaim=%.3f large=%.3f stats=%.3f freelist=%.3f used=%d blocks=%d largeBytes=%d",
+            tPerf0,
+            (int)generational,
+            (tPerfEnd-tPerf0)*1000, (tPerfMark-tPerf0)*1000, (tPerfReclaim-tPerfMark)*1000,
+            (tPerfLarge-tPerfReclaim)*1000, (tPerfStats-tPerfLarge)*1000, (tPerfEnd-tPerfStats)*1000,
+            (int)MemUsage(), (int)mAllBlocks.size(), (int)mLargeAllocated);
+      }
+      #endif
+
       mAllBlocksCount   = mAllBlocks.size();
       mCurrentRowsInUse = mRowsInUse;
+
+      sMinorIntervalLastCollect = __hxcpp_time_stamp();
 
       #ifdef SHOW_MEM_EVENTS
       GCLOG("Collect Done\n");
@@ -5536,6 +6000,44 @@ public:
       return mLargeAllocated + (mRowsInUse<<IMMIX_LINE_BITS);
    }
 
+   #ifdef HXCPP_GC_CENSUS
+   void CensusLargePool(FILE *f)
+   {
+      size_t largeCount = 0, largeTotal = 0;
+      int hist[5] = {0,0,0,0,0}; // <64KB, <256KB, <1MB, <4MB, >=4MB
+      size_t topSize[6] = {0,0,0,0,0,0};
+      mLargeListLock.lock();
+      int n = mLargeList.size();
+      for(int i=0;i<n;i++)
+      {
+         unsigned int *blob = mLargeList[i];
+         size_t sz = blob[0];
+         largeCount++;
+         largeTotal += sz;
+         int bucket = sz<65536 ? 0 : sz<262144 ? 1 : sz<1048576 ? 2 : sz<4194304 ? 3 : 4;
+         hist[bucket]++;
+         for(int t=0;t<6;t++)
+         {
+            if (sz > topSize[t])
+            {
+               for(int s=5;s>t;s--)
+                  topSize[s] = topSize[s-1];
+               topSize[t] = sz;
+               break;
+            }
+         }
+      }
+      mLargeListLock.unlock();
+      fprintf(f,"large-pool blobs=%d bytes=%d hist <64KB=%d 64K-256K=%d 256K-1M=%d 1M-4M=%d >4M=%d\n",
+         (int)largeCount, (int)largeTotal, hist[0], hist[1], hist[2], hist[3], hist[4]);
+      fprintf(f,"large-pool top blob sizes (MB):");
+      for(int t=0;t<6;t++)
+         if (topSize[t] > 0)
+            fprintf(f," %.1f", topSize[t]/1048576.0);
+      fprintf(f,"\n");
+   }
+   #endif // HXCPP_GC_CENSUS
+
    bool IsAllBlock(BlockData *block)
    {
       if (mAllBlocks.size())
@@ -5603,6 +6105,7 @@ public:
    size_t mTotalAfterLastCollect;
    size_t mAllBlocksCount;
    double mGenerationalRetainEstimate;
+   hx::QuickVec<hx::Object *> mRememberedSet;
 
    hx::MarkContext mMarker;
 
@@ -5866,10 +6369,9 @@ public:
          GCLOG("Uncleaned referrers\n");
       }
 
-      if (sGcMode==gcmGenerational)
-         mOldReferrers = hx::sGlobalChunks.alloc();
-      else
-         mOldReferrers = 0;
+      // A thread attached in full mode would otherwise keep this NULL and
+      // silently drop every edge it wrote.
+      mOldReferrers = hx::sGlobalChunks.alloc();
       #endif
 
 
@@ -6947,6 +7449,179 @@ Dynamic _hx_gc_freeze(Dynamic inObject)
 
 
 
+#ifdef HXCPP_GC_CENSUS
+static void gcCensusName(void *cls, char *buf, size_t bufn)
+{
+   if (!cls)
+   {
+      snprintf(buf, bufn, "(null)");
+      return;
+   }
+   if (cls == (void *)1)
+   {
+      snprintf(buf, bufn, "(root)");
+      return;
+   }
+   hx::Class_obj *co = (hx::Class_obj*)cls;
+   if (co && co->mName.__s && co->mName.length > 0)
+      snprintf(buf, bufn, "%s", co->mName.utf8_str());
+   else
+      snprintf(buf, bufn, "(no name)");
+}
+
+static void gcCensusPrintOwners(FILE *f, GcCensusPair *table, void *target, const char *prefix, int max)
+{
+   struct OwnerAgg { void *owner; int count; };
+   OwnerAgg agg[48];
+   int aggN = 0;
+   for(int pI=0;pI<GC_CENSUS_PAIRS;pI++)
+   {
+      GcCensusPair &p = table[pI];
+      if (p.target != target || !p.count)
+         continue;
+      bool merged = false;
+      for(int a=0;a<aggN;a++)
+      {
+         if (agg[a].owner == p.owner)
+         {
+            agg[a].count += p.count;
+            merged = true;
+            break;
+         }
+      }
+      if (!merged && aggN < 48)
+      {
+         agg[aggN].owner = p.owner;
+         agg[aggN].count = p.count;
+         aggN++;
+      }
+   }
+   for(int a=1;a<aggN;a++)   // insertion sort, biggest owners first
+   {
+      OwnerAgg key = agg[a];
+      int j = a - 1;
+      while(j >= 0 && agg[j].count < key.count)
+      {
+         agg[j+1] = agg[j];
+         j--;
+      }
+      agg[j+1] = key;
+   }
+   int show = aggN < max ? aggN : max;
+   for(int a=0;a<show;a++)
+   {
+      char obuf[160];
+      gcCensusName(agg[a].owner, obuf, sizeof(obuf));
+      fprintf(f,"    %s%-44s n=%d\n", prefix, obuf, agg[a].count);
+   }
+   if (aggN > show)
+      fprintf(f,"    %s... %d more distinct owner classes\n", prefix, aggN - show);
+}
+
+void __hxcpp_gc_census_dump()
+{
+   if (!sGlobalAlloc)
+      return;
+   if (sCensusActive)   // re-entrancy guard: never nest census collects
+      return;
+
+   for(int i=0;i<GC_CENSUS_SLOTS;i++)
+   {
+      sgCensus[i].cls = 0;
+      sgCensus[i].count = 0;
+      sgCensus[i].bytes = 0;
+      for(int b=0;b<8;b++) sgCensus[i].rowHist[b] = 0;
+   }
+   sCensusOverflow = 0;
+   sCensusNoClassCount = 0;
+   sCensusNoClassBytes = 0;
+   sCensusRawCount = 0;
+   sCensusRawBytes = 0;
+   for(int i=0;i<GC_CENSUS_PAIRS;i++)
+   {
+      sgCensusPairs[i].owner = 0;
+      sgCensusPairs[i].target = 0;
+      sgCensusPairs[i].count = 0;
+      sgCensusChain2[i].owner = 0;
+      sgCensusChain2[i].target = 0;
+      sgCensusChain2[i].count = 0;
+   }
+   sCensusPairOverflow = 0;
+   sCensusChain2Overflow = 0;
+
+   sCensusActive = 1;
+   __hxcpp_collect(false);
+   sCensusActive = 0;
+
+   GcCensusSlot live[GC_CENSUS_SLOTS];
+   int n = 0;
+   int totalBytes = 0, totalCount = 0;
+   for(int i=0;i<GC_CENSUS_SLOTS;i++)
+   {
+      if (sgCensus[i].cls && sgCensus[i].count)
+      {
+         live[n++] = sgCensus[i];
+         totalBytes += sgCensus[i].bytes;
+         totalCount += sgCensus[i].count;
+      }
+   }
+
+   for(int i=1;i<n;i++)
+   {
+      GcCensusSlot key = live[i];
+      int j = i - 1;
+      while(j >= 0 && live[j].bytes < key.bytes)
+      {
+         live[j+1] = live[j];
+         j--;
+      }
+      live[j+1] = key;
+   }
+
+   FILE *f = fopen("gc_census.log","a");
+   if (!f)
+      return;
+   fprintf(f,"census classes=%d objects=%d approxBytes=%d noClass=%d/%d overflow=%d\n",
+      n, totalCount, totalBytes, sCensusNoClassCount, sCensusNoClassBytes, sCensusOverflow);
+   fprintf(f,"raw-allocs count=%d approxBytes=%d (string buffers etc, non-container)\n",
+      sCensusRawCount, sCensusRawBytes);
+   sGlobalAlloc->CensusLargePool(f);
+   int maxRows = n < 64 ? n : 64;
+   for(int i=0;i<maxRows;i++)
+   {
+      hx::Class_obj *co = (hx::Class_obj*)live[i].cls;
+      char nameBuf[160];
+      nameBuf[0] = 0;
+      if (co && co->mName.__s && co->mName.length > 0)
+         snprintf(nameBuf, sizeof(nameBuf), "%s", co->mName.utf8_str());
+      else
+         snprintf(nameBuf, sizeof(nameBuf), "(no name)");
+      fprintf(f,"  %-44s objects=%-9d bytes=%d\n", nameBuf, live[i].count, live[i].bytes);
+   }
+
+   int maxOwnRows = n < 12 ? n : 12;
+   fprintf(f,"ownership first-touch owners (overflow=%d chain2overflow=%d); size-rows = 128-byte Immix rows:\n",
+      sCensusPairOverflow, sCensusChain2Overflow);
+   for(int i=0;i<maxOwnRows;i++)
+   {
+      char nameBuf[160];
+      gcCensusName(live[i].cls, nameBuf, sizeof(nameBuf));
+      fprintf(f,"  owners[%s] objects=%d bytes=%d\n", nameBuf, live[i].count, live[i].bytes);
+      fprintf(f,"    size-rows: 1=%d 2=%d 3=%d 4=%d 5=%d 6=%d 7=%d 8+=%d\n",
+         live[i].rowHist[0], live[i].rowHist[1], live[i].rowHist[2], live[i].rowHist[3],
+         live[i].rowHist[4], live[i].rowHist[5], live[i].rowHist[6], live[i].rowHist[7]);
+
+      gcCensusPrintOwners(f, sgCensusPairs, live[i].cls, "", 8);
+      gcCensusPrintOwners(f, sgCensusChain2, live[i].cls, "grand <- ", 4);
+   }
+   fclose(f);
+}
+#else // HXCPP_GC_CENSUS
+void __hxcpp_gc_census_dump()
+{
+}
+#endif // HXCPP_GC_CENSUS
+
 void __hxcpp_spam_collects(int inEveryNCalls)
 {
    #ifdef HXCPP_DEBUG
@@ -7075,6 +7750,35 @@ void __hxcpp_gc_safe_point()
 {
     if (hx::gPauseForCollect)
       hx::PauseForCollect();
+}
+
+
+void __hxcpp_gc_yieldpoint()
+{
+   if (!sGlobalAlloc || !sgInternalEnable)
+      return;
+
+   if (!sMinorIntervalParsed)
+   {
+      sMinorIntervalParsed = true;
+      const char *v = getenv("HXCPP_GC_MINOR_INTERVAL_MS");
+      if (v)
+      {
+         int ms = atoi(v);
+         sMinorIntervalSeconds = ms>0 ? ms/1000.0 : 0.0;
+      }
+   }
+
+   if (!sGcSoftPending && sMinorIntervalSeconds > 0 &&
+       sGlobalAlloc->MemUsage() > sMinorIntervalMinUsed &&
+       __hxcpp_time_stamp() - sMinorIntervalLastCollect > sMinorIntervalSeconds)
+      sGcSoftPending = 1;
+
+   int expected = 1;
+   if (_hx_atomic_compare_exchange(&sGcSoftPending, expected, 0) != expected)
+      return;
+
+   CollectFromThisThread(false,false);
 }
 
 //#define HXCPP_FORCE_OBJ_MAP
