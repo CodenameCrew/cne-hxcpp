@@ -27,6 +27,7 @@ static bool sgIsCollecting = false;
 
 #ifdef HX_WINDOWS
 #include <windows.h>
+#ifdef HXCPP_GC_CRASH_DUMP
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
 
@@ -62,6 +63,7 @@ static void GcRegisterCrashDumpFilter()
    SetUnhandledExceptionFilter(GcCrashDumpFilter);
 }
 static bool sGcCrashDumpRegistered = (GcRegisterCrashDumpFilter(), true);
+#endif
 #endif
 
 #ifdef HXCPP_GC_PERF
