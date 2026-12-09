@@ -20,6 +20,8 @@
 #define HXCPP_GC_FUNCTIONS_1
 
 // Function called by the haxe code...
+HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_safe_point();
+extern "C" HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_yieldpoint();
 
 #ifdef HXCPP_TELEMETRY
 extern void __hxt_gc_new(hx::StackContext *inStack, void* obj, int inSize, const char *inName);
@@ -39,8 +41,6 @@ HXCPP_EXTERN_CLASS_ATTRIBUTES double __hxcpp_gc_mem_info(int inWhat);
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_census_dump();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_enter_gc_free_zone();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_exit_gc_free_zone();
-HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_safe_point();
-extern "C" HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_gc_yieldpoint();
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_spam_collects(int inEveryNCalls);
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_set_minimum_working_memory(int inBytes);
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_set_minimum_free_space(int inBytes);
