@@ -40,6 +40,9 @@
  <flag value='-DHXCPP_OBJC' if="objc"  tag="haxe"/>
  <flag value='-DHXCPP_GC_DEBUG_LEVEL=${HXCPP_GC_DEBUG_LEVEL}' if="HXCPP_GC_DEBUG_LEVEL" tag="gc" />
  <flag value='-DHXCPP_GC_VERIFY' if="HXCPP_GC_VERIFY" tag="gc" />
+ <flag value='-DHXCPP_GC_PERF' if="HXCPP_GC_PERF" tag="gc" />
+ <flag value='-DHXCPP_GC_CENSUS' if="HXCPP_GC_CENSUS" tag="gc" />
+ <flag value='-DHXCPP_GC_CRASH_DUMP' if="HXCPP_GC_CRASH_DUMP" tag="gc" />
  <flag value='-DHXCPP_WINXP_COMPAT' if="HXCPP_WINXP_COMPAT" tag="haxe"/>
  
  <!-- fwd these defines into haxe target so we can check for it in telemetry -->

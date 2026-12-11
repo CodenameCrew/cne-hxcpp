@@ -362,7 +362,8 @@ enum
 
 struct MarkChunk
 {
-   enum { SIZE = 62 };
+   // 4x the original 62: fewer global-queue handoffs.
+   enum { SIZE = 248 };
    enum { OBJ_ARRAY_JOB = -1 };
 
    inline MarkChunk() : count(0), next(0) { }
