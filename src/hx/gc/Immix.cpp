@@ -2512,18 +2512,18 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
 
             // Recursive mark so stack stays intact..
             #if (HXCPP_GC_DEBUG_LEVEL>0)
-            { hx::Object *prevOwner = mCensusOwner;
-              hx::Object *prevChain2 = mCensusChain2;
-              mCensusOwner = inPtr; mCensusChain2 = prevOwner;
+            { hx::Object *prevOwner = __inCtx->mCensusOwner;
+              hx::Object *prevChain2 = __inCtx->mCensusChain2;
+              __inCtx->mCensusOwner = inPtr; __inCtx->mCensusChain2 = prevOwner;
               inPtr->__Mark(__inCtx);
-              mCensusOwner = prevOwner; mCensusChain2 = prevChain2; }
+              __inCtx->mCensusOwner = prevOwner; __inCtx->mCensusChain2 = prevChain2; }
             #else
             if (gCollectTrace)
-               { hx::Object *prevOwner = mCensusOwner;
-                 hx::Object *prevChain2 = mCensusChain2;
-                 mCensusOwner = inPtr; mCensusChain2 = prevOwner;
+               { hx::Object *prevOwner = __inCtx->mCensusOwner;
+                 hx::Object *prevChain2 = __inCtx->mCensusChain2;
+                 __inCtx->mCensusOwner = inPtr; __inCtx->mCensusChain2 = prevOwner;
                  inPtr->__Mark(__inCtx);
-                 mCensusOwner = prevOwner; mCensusChain2 = prevChain2; }
+                 __inCtx->mCensusOwner = prevOwner; __inCtx->mCensusChain2 = prevChain2; }
             else
                __inCtx->pushObj(inPtr);
             #endif
