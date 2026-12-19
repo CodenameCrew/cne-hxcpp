@@ -27,6 +27,7 @@
 </section>
 
 <include name="toolchain/gcc-toolchain.xml"/>
+<set name="HXCPP_LTO_FLAGS" value="-flto=auto" if="HXCPP_OPTIMIZE_LINK" unless="HXCPP_LTO_FLAGS"/>
 <set name="noM32" value="1" if="HXCPP_NO_M32" />
 <set name="noM32" value="1" if="HXCPP_M64" />
 <set name="noM32" value="1" if="rpi" />
@@ -36,7 +37,7 @@
 <compiler id="linux" exe="g++" if="linux">
   <exe name="${CXX}" if="CXX" />
   <flag value="-c"/>
-  <flag value="-flto" if="HXCPP_OPTIMIZE_LINK" unless="debug"/>
+  <flag value="${HXCPP_LTO_FLAGS}" if="HXCPP_OPTIMIZE_LINK" unless="debug"/>
   <flag value="-fvisibility=hidden"/>
   <cppflag value="-frtti"/>
   <flag value="-g" if="HXCPP_DEBUG_LINK"/>
@@ -63,6 +64,7 @@
   <exe name="${CXX}" if="CXX" />
   <fromfile value="" if="GCC_OLD" />
   <flag value="-shared"/>
+  <flag value="${HXCPP_LTO_FLAGS}" if="HXCPP_OPTIMIZE_LINK" unless="debug"/>
   <flag value="-fpic"/>
   <flag value="-fPIC"/>
   <flag value="-m32" unless="noM32"/>
@@ -78,6 +80,7 @@
 <linker id="exe" exe="g++" if="linux">
   <exe name="${CXX}" if="CXX" />
   <fromfile value="" if="GCC_OLD" />
+  <flag value="${HXCPP_LTO_FLAGS}" if="HXCPP_OPTIMIZE_LINK" unless="debug"/>
   <flag value="-debug" if="HXCPP_DEBUG_LINK" />
   <flag value="-rdynamic"/>
   <flag value="-m32" unless="noM32"/>
