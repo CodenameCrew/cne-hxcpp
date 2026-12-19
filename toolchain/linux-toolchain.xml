@@ -63,6 +63,7 @@
   <exe name="${CXX}" if="CXX" />
   <fromfile value="" if="GCC_OLD" />
   <flag value="-shared"/>
+  <flag value="-flto" if="HXCPP_OPTIMIZE_LINK" unless="debug"/>
   <flag value="-fpic"/>
   <flag value="-fPIC"/>
   <flag value="-m32" unless="noM32"/>
@@ -78,6 +79,7 @@
 <linker id="exe" exe="g++" if="linux">
   <exe name="${CXX}" if="CXX" />
   <fromfile value="" if="GCC_OLD" />
+  <flag value="-flto" if="HXCPP_OPTIMIZE_LINK" unless="debug"/>
   <flag value="-debug" if="HXCPP_DEBUG_LINK" />
   <flag value="-rdynamic"/>
   <flag value="-m32" unless="noM32"/>
