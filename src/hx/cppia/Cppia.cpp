@@ -2071,13 +2071,36 @@ void genNullReferenceExceptionCheck(CppiaCompiler *compiler, const JitVal &reg)
 
 
 
+static int enumIndexOf(hx::Object *inObj, bool inMustBeEnum)
+{
+   if (!inObj)
+      hx::Throw( HX_CSTRING("Null Object Reference") );
+   if (inObj->__GetType()==vtEnum)
+      return static_cast<EnumBase_obj *>(inObj)->_hx_getIndex();
+   if (inMustBeEnum)
+      hx::Throw( HX_CSTRING("Cannot match a value that is not an enum: ") + inObj->toString() );
+   return -1;
+}
+
+#ifdef CPPIA_JIT
+static int SLJIT_FUNC enumIndexOfNative(hx::Object *inObj, int inMustBeEnum)
+{
+   TRY_NATIVE
+   return enumIndexOf(inObj, inMustBeEnum);
+   CATCH_NATIVE
+   return -1;
+}
+#endif
+
 struct CallGetIndex : public CppiaIntExpr
 {
    CppiaExpr   *thisExpr;
+   bool        mustBeEnum;
 
    CallGetIndex(CppiaExpr *inSrc, CppiaExpr *inThis) : CppiaIntExpr(inSrc)
    {
       thisExpr = inThis;
+      mustBeEnum = false;
    }
 
    const char *getName() HXCPP_OVERRIDE { return "__Index"; }
@@ -2089,8 +2112,8 @@ struct CallGetIndex : public CppiaIntExpr
    int runInt(CppiaCtx *ctx) HXCPP_OVERRIDE
    {
       hx::Object *obj = thisExpr->runObject(ctx);
-      CPPIA_CHECK(obj);
-      return static_cast<EnumBase_obj *>(obj)->_hx_getIndex();
+      BCR_CHECK_RET(0);
+      return enumIndexOf(obj, mustBeEnum);
    }
 
 
@@ -2098,14 +2121,9 @@ struct CallGetIndex : public CppiaIntExpr
    void genCode(CppiaCompiler *compiler, const JitVal &inDest,ExprType destType) HXCPP_OVERRIDE
    {
       thisExpr->genCode(compiler, sJitTemp0, etObject);
-      genNullReferenceExceptionCheck(compiler,sJitTemp0);
-      if (destType==etInt)
-         compiler->move( inDest, sJitTemp0.star( jtInt, offsetof(hx::EnumBase_obj, index) ) );
-      else
-      {
-         compiler->move( sJitTemp0, sJitTemp0.star( jtInt, offsetof(hx::EnumBase_obj, index) ) );
-         compiler->convert( sJitTemp0, etInt, inDest, destType );
-      }
+      compiler->callNative( (void *)enumIndexOfNative, sJitTemp0.as(jtPointer), (int)mustBeEnum );
+      compiler->checkException();
+      compiler->convertReturnReg( etInt, inDest, destType );
    }
    #endif
 };
@@ -6275,6 +6293,8 @@ struct SwitchExpr : public CppiaExpr
       }
       if (defaultCase)
          defaultCase = defaultCase->link(inModule);
+      else if (CallGetIndex *getIndex = dynamic_cast<CallGetIndex *>(condition))
+         getIndex->mustBeEnum = true;
       return this;
    }
 
