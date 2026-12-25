@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 #include <thread>
 #include <condition_variable>
 #include <thread>
@@ -335,7 +336,7 @@ int gInAlloc = false;
 // This is recalculated from the other parameters
 static size_t sWorkingMemorySize = 256*1024;
 
-// Past 80% of the target, lime's frame loop collects instead of an allocation.
+// Soft request consumed by __hxcpp_gc_yieldpoint at frame end.
 static volatile int sGcSoftPending = 0;
 static size_t sSoftTriggerRows = 0;
 
@@ -344,15 +345,10 @@ static inline void UpdateSoftTriggerRows()
    sSoftTriggerRows = (sWorkingMemorySize>>IMMIX_LINE_BITS)*4/5;
 }
 
-// Time floor; 0 disables, HXCPP_GC_MINOR_INTERVAL_MS overrides.
-#ifdef HXCPP_GC_MINOR_INTERVAL_MS
-static double sMinorIntervalSeconds = (double)(HXCPP_GC_MINOR_INTERVAL_MS)/1000.0;
-#else
-static double sMinorIntervalSeconds = 3.0;
-#endif
+// Extra borrow budget past sWorkingMemorySize before in-allocation collect; 0 = old immediate collect.
+static size_t sPreemptBorrowBytes = 32*1024*1024;
 static double sMinorIntervalLastCollect = 0.0;
 static bool   sMinorIntervalParsed = false;
-static const size_t sMinorIntervalMinUsed = 64<<20;
 
 #ifdef HXCPP_GC_MOVING
 // Just not sure what this shold be
@@ -895,7 +891,7 @@ enum ThreadPoolJob
 
 int sgThreadCount = 0;
 static ThreadPoolJob sgThreadPoolJob = tpjNone;
-static bool sgThreadPoolAbort = false;
+static std::atomic<bool> sgThreadPoolAbort(false);
 
 // Pthreads enters the sleep state while holding a mutex, so it no cost to update
 //  the sleeping state and thereby avoid over-signalling the condition
@@ -3679,7 +3675,8 @@ public:
          if (inDelta>0 && (inDelta+mLargeAllocated > mLargeAllocForceRefresh) && sgInternalEnable)
          {
             //GCLOG("onMemoryChange alloc causing collection");
-            CollectFromThisThread(false,false);
+            // Deferred to frame-end yieldpoint; callers can be arbitrary threads.
+            sGcSoftPending = 1;
          }
 
          int rounded = (inDelta +3) & ~3;
@@ -3923,9 +3920,6 @@ public:
 
    BlockDataInfo *GetFreeBlock(int inRequiredBytes, hx::ImmixAllocator *inAlloc)
    {
-      if (!sGcSoftPending && sSoftTriggerRows && mCurrentRowsInUse > sSoftTriggerRows)
-         sGcSoftPending = 1;
-
       while(true)
       {
          BlockDataInfo *result = GetNextFree(inRequiredBytes);
@@ -3958,6 +3952,13 @@ public:
          bool forceCompact = false;
          if (!result && allowMoreBlocks() && (!sgInternalEnable || GetWorkingMemory()<sWorkingMemorySize))
          {
+            if (AllocMoreBlocks(forceCompact,false))
+               result = GetNextFree(inRequiredBytes);
+         }
+
+         if (!result && sgInternalEnable && GetWorkingMemory() < sWorkingMemorySize + sPreemptBorrowBytes)
+         {
+            sGcSoftPending = 1;
             if (AllocMoreBlocks(forceCompact,false))
                result = GetNextFree(inRequiredBytes);
          }
@@ -5796,6 +5797,8 @@ public:
       mAllBlocksCount   = mAllBlocks.size();
       mCurrentRowsInUse = mRowsInUse;
 
+      // Avoid collecting again at frame end after an in-allocation or manual collect.
+      sGcSoftPending = 0;
       sMinorIntervalLastCollect = __hxcpp_time_stamp();
 
       #ifdef SHOW_MEM_EVENTS
@@ -6575,6 +6578,8 @@ public:
    void PauseForCollect()
    {
       #ifndef HXCPP_SINGLE_THREADED_APP
+      if (mGCFreeZone)
+         return;
       volatile int dummy = 1;
       mBottomOfStack = (int *)&dummy;
       CAPTURE_REGS;
@@ -7776,18 +7781,10 @@ void __hxcpp_gc_yieldpoint()
    if (!sMinorIntervalParsed)
    {
       sMinorIntervalParsed = true;
-      const char *v = getenv("HXCPP_GC_MINOR_INTERVAL_MS");
-      if (v)
-      {
-         int ms = atoi(v);
-         sMinorIntervalSeconds = ms>0 ? ms/1000.0 : 0.0;
-      }
+      const char *v = getenv("HXCPP_GC_PREEMPT_BORROW_MB");
+      if (v && atoi(v)>=0)
+         sPreemptBorrowBytes = (size_t)atoi(v)*1024*1024;
    }
-
-   if (!sGcSoftPending && sMinorIntervalSeconds > 0 &&
-       sGlobalAlloc->MemUsage() > sMinorIntervalMinUsed &&
-       __hxcpp_time_stamp() - sMinorIntervalLastCollect > sMinorIntervalSeconds)
-      sGcSoftPending = 1;
 
    int expected = 1;
    if (_hx_atomic_compare_exchange(&sGcSoftPending, expected, 0) != expected)
