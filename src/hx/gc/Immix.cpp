@@ -3572,7 +3572,8 @@ public:
          #ifdef SHOW_MEM_EVENTS
          //GCLOG("Large alloc causing collection");
          #endif
-         CollectFromThisThread(false,false);
+         _hx_atomic_exchange(&sGcSoftPending, 1);
+         //CollectFromThisThread(false,false);
       }
 
       inSize = (inSize +3) & ~3;
@@ -3676,7 +3677,7 @@ public:
          {
             //GCLOG("onMemoryChange alloc causing collection");
             // Deferred to frame-end yieldpoint; callers can be arbitrary threads.
-            sGcSoftPending = 1;
+            _hx_atomic_exchange(&sGcSoftPending, 1);
          }
 
          int rounded = (inDelta +3) & ~3;
@@ -3958,7 +3959,7 @@ public:
 
          if (!result && sgInternalEnable && GetWorkingMemory() < sWorkingMemorySize + sPreemptBorrowBytes)
          {
-            sGcSoftPending = 1;
+            _hx_atomic_exchange(&sGcSoftPending, 1);
             if (AllocMoreBlocks(forceCompact,false))
                result = GetNextFree(inRequiredBytes);
          }
@@ -5798,7 +5799,7 @@ public:
       mCurrentRowsInUse = mRowsInUse;
 
       // Avoid collecting again at frame end after an in-allocation or manual collect.
-      sGcSoftPending = 0;
+      _hx_atomic_exchange(&sGcSoftPending, 0);
       sMinorIntervalLastCollect = __hxcpp_time_stamp();
 
       #ifdef SHOW_MEM_EVENTS
@@ -7183,6 +7184,7 @@ void *InternalNew(int inSize,bool inIsObject)
    if (sgSpamCollects && sgAllocsSinceLastSpam>=sgSpamCollects)
    {
       //GCLOG("InternalNew spam\n");
+      //_hx_atomic_exchange(&sGcSoftPending, 1);
       CollectFromThisThread(false,false);
    }
    _hx_atomic_add(&sgAllocsSinceLastSpam, 1);
