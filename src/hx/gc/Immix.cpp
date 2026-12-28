@@ -194,11 +194,11 @@ static void gcCensusRecord(void *cls, int approxBytes, void *ownerCls, void *cha
 
 // Freeing inside the pause measured several ms; both go to a worker.
 struct GCDeferredFree { void *ptr; bool isBlock; };
-static std::mutex                  sgFreeLock;
-static std::condition_variable     sgFreeCv;
-static std::vector<GCDeferredFree> sgFreeQueue;
-static std::thread                *sgFreeThread = 0;
-static bool                        sgFreeQuit = false;
+static std::mutex                  &sgFreeLock   = *new std::mutex();
+static std::condition_variable     &sgFreeCv     = *new std::condition_variable();
+static std::vector<GCDeferredFree> &sgFreeQueue  = *new std::vector<GCDeferredFree>();
+static std::thread                 *sgFreeThread = 0;
+static bool                         sgFreeQuit   = false;
 
 static void GCDeferredFreeThreadProc()
 {
